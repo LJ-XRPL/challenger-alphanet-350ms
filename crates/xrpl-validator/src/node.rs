@@ -965,12 +965,22 @@ impl NodeRuntime {
                     self.record_handler_elapsed("rpc", started);
                 }
                 Some(queued) = self.cmd_rx.recv() => {
-                    let wait_us = u64::try_from(queued.enqueued_at.elapsed().as_micros())
-                        .unwrap_or(u64::MAX);
-                    self.rpc_metrics.record_queue_wait_us(wait_us);
-                    let started = Instant::now();
-                    self.handle_command(queued.cmd).await;
-                    self.record_handler_elapsed("rpc", started);
+                    let batch_started = Instant::now();
+                    let mut next = Some(queued);
+                    let mut handled = 0usize;
+                    while let Some(item) = next {
+                        let wait_us = u64::try_from(item.enqueued_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX);
+                        self.rpc_metrics.record_queue_wait_us(wait_us);
+                        let started = Instant::now();
+                        self.handle_command(item.cmd).await;
+                        self.record_handler_elapsed("rpc", started);
+                        handled += 1;
+                        if handled >= 32 || batch_started.elapsed() >= Duration::from_millis(4) {
+                            break;
+                        }
+                        next = self.cmd_rx.try_recv().ok();
+                    }
                 }
             }
         }
@@ -1538,7 +1548,12 @@ impl NodeRuntime {
                 self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
             }
             PeerMessage::Transactions(mut batch) if self.bootstrap.is_none() => {
-                let take = batch.transactions.len().min(TX_BATCH_SLICE_CAP);
+                let slice_cap = if self.engine.parms().ledger_min_close_ms < 1_000 {
+                    64
+                } else {
+                    TX_BATCH_SLICE_CAP
+                };
+                let take = batch.transactions.len().min(slice_cap);
                 let slice: Vec<_> = batch.transactions.drain(..take).collect();
                 if !batch.transactions.is_empty() {
                     self.bulk_overlay_queue.push_front(OverlayEvent::Message {
@@ -1547,8 +1562,56 @@ impl NodeRuntime {
                         message: PeerMessage::Transactions(batch),
                     });
                 }
-                for tx_msg in slice {
-                    self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
+                let mut batch_seen = HashSet::with_capacity(slice.len());
+                let unseen: Vec<(Hash256, TMTransaction)> = slice
+                    .into_iter()
+                    .filter_map(|tx_msg| {
+                        if tx_msg.raw_transaction.len() > 1_048_576 {
+                            return None;
+                        }
+                        let tx_id = tx_msg.transaction_id();
+                        if self.seen_txs.contains(&tx_id) || !batch_seen.insert(tx_id) {
+                            return None;
+                        }
+                        Some((tx_id, tx_msg))
+                    })
+                    .collect();
+                if unseen.len() >= 4 {
+                    use rayon::prelude::*;
+                    let rules = self.open_view.rules().clone();
+                    let decoded: Vec<_> = unseen
+                        .into_par_iter()
+                        .filter_map(|(tx_id, tx_msg)| {
+                            let tx_obj = tx_msg.decode_stobject().ok()?;
+                            if is_pseudo_tx(&tx_obj) {
+                                return None;
+                            }
+                            if !xrpl_tx_engine::check_preflight_signatures(
+                                &tx_obj,
+                                ApplyFlags::NONE,
+                                &rules,
+                            )
+                            .is_tes_success()
+                            {
+                                return None;
+                            }
+                            Some((tx_id, tx_msg, tx_obj, ApplyFlags::PREVERIFIED_SIG))
+                        })
+                        .collect();
+                    for (tx_id, tx_msg, tx_obj, flags) in decoded {
+                        self.handle_inbound_transaction_decoded(
+                            Some(peer_id),
+                            tx_id,
+                            tx_msg,
+                            tx_obj,
+                            flags,
+                        )
+                        .await;
+                    }
+                } else {
+                    for (_tx_id, tx_msg) in unseen {
+                        self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
+                    }
                 }
             }
             PeerMessage::ProposeSet(tm_prop) if self.bootstrap.is_none() => {
@@ -2034,6 +2097,9 @@ impl NodeRuntime {
         from_peer: Option<PeerId>,
         tx_msg: TMTransaction,
     ) {
+        if tx_msg.raw_transaction.len() > 1_048_576 {
+            return;
+        }
         let tx_id = tx_msg.transaction_id();
         if self.seen_txs.contains(&tx_id) {
             return;
@@ -2044,7 +2110,21 @@ impl NodeRuntime {
         if is_pseudo_tx(&tx_obj) {
             return;
         }
+        self.handle_inbound_transaction_decoded(from_peer, tx_id, tx_msg, tx_obj, ApplyFlags::NONE)
+            .await;
+    }
 
+    async fn handle_inbound_transaction_decoded(
+        &mut self,
+        from_peer: Option<PeerId>,
+        tx_id: Hash256,
+        tx_msg: TMTransaction,
+        tx_obj: xrpl_codec::STObject,
+        apply_flags: ApplyFlags,
+    ) {
+        if self.seen_txs.contains(&tx_id) {
+            return;
+        }
         let is_open = self.engine.phase() == ConsensusPhase::Open;
         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
         if self.deferred_txs.len() >= self.effective_max_open_txs() {
@@ -2054,8 +2134,7 @@ impl NodeRuntime {
             return;
         }
 
-        let outcome =
-            self.admit_transaction(tx_id, &tx_msg.raw_transaction, &tx_obj, ApplyFlags::NONE);
+        let outcome = self.admit_transaction(tx_id, &tx_msg.raw_transaction, &tx_obj, apply_flags);
         match outcome {
             Ok(r) if r.ter == TER::TerQueued => return,
             Ok(r) if r.applied => {
