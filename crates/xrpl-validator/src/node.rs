@@ -198,6 +198,18 @@ impl ValidatorNode {
             cfg.peers_max_inbound
         };
         overlay_cfg.tx_relay_fanout = 0;
+        // On sub-second consensus networks (<1s target block time), disable pull-based
+        // `txrr2=1` (20ms linger + 1 extra RTT = ~200ms across continents) and use 2ms
+        // micro-batched push (`TMTransactions`) so bursts reach all validators in 0.5 RTT.
+        if cfg.consensus_parms_override.as_ref().is_some_and(|p| {
+            p.ledger_idle_interval_ms
+                .min(p.ledger_min_close_ms)
+                .saturating_add(p.ledger_min_consensus_ms)
+                < 1_000
+        }) {
+            overlay_cfg.txrr2_enabled = false;
+            overlay_cfg.tx_batch_linger = Duration::from_millis(2);
+        }
         if let Some(header) = &lcl_header {
             overlay_cfg.closed_ledger = Some(lcl_hash);
             overlay_cfg.previous_ledger = Some(Hash256(header.parent_hash));
