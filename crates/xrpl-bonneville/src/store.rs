@@ -1928,6 +1928,220 @@ impl FlatState {
         })
     }
 
+    /// Returns `true` if `rollback_to_seq(target_seq, _)` is currently eligible
+    /// (no active compaction/relocation state and `target_seq` is retained below `latest_seq`).
+    #[must_use]
+    pub fn can_rollback_to_seq(&self, target_seq: u32) -> bool {
+        if self.compaction_commit_in_flight.load(Ordering::Acquire)
+            || !self.pending_undo_remap.is_empty()
+            || self.pending_ranges_stale
+        {
+            return false;
+        }
+        target_seq > 0 && target_seq < self.latest_seq() && self.version(target_seq).is_some()
+    }
+
+    /// Rolls back speculative unvalidated ledgers above retained `target_seq` and replaces
+    /// `target_seq` with the state produced by applying `changes_from_current` to the current
+    /// latest ledger tip.
+    ///
+    /// Pre-validates the merged state root via [`FlatState::preview_root_at`] against the
+    /// header's `account_hash` before mutating disk or rolling back, so a mismatched delta
+    /// never truncates retained state.
+    pub fn rollback_and_replace_ledger(
+        &mut self,
+        target_seq: u32,
+        header_raw: &[u8],
+        changes_from_current: &[(Key, Option<Vec<u8>>)],
+    ) -> Result<Hash, FlatStateError> {
+        let expected_root = check_header(target_seq, header_raw)?;
+        let latest_seq = self.latest_seq();
+        if target_seq == latest_seq {
+            return self.replace_latest_ledger(target_seq, header_raw, changes_from_current);
+        }
+        if target_seq == 0 || target_seq > latest_seq {
+            return Err(FlatStateError::invalid(format!(
+                "rollback_and_replace_ledger target seq {target_seq} is not below latest seq {latest_seq}"
+            )));
+        }
+        let Some((target_root, target_root_hash)) =
+            self.version(target_seq).map(|v| (v.root, v.root_hash))
+        else {
+            return Err(FlatStateError::invalid(format!(
+                "rollback_and_replace_ledger target seq {target_seq} is not retained in Bonneville"
+            )));
+        };
+        let latest_root = self.current_root();
+
+        let mut merged: std::collections::BTreeMap<Key, Option<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        for (k, v) in changes_from_current {
+            if merged.insert(*k, v.clone()).is_some() {
+                return Err(FlatStateError::invalid("duplicate key in ledger changes"));
+            }
+        }
+
+        fn collect_latest_values(
+            st: &FlatState,
+            slot: Slot,
+            out: &mut std::collections::BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            match slot {
+                Slot::Empty => Ok(()),
+                Slot::Leaf(l) => {
+                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    out.entry(rec.key).or_insert_with(|| Some(rec.into_blob()));
+                    Ok(())
+                }
+                Slot::Inner(n) => {
+                    let mut stack = vec![n];
+                    while let Some(cur) = stack.pop() {
+                        for child in st.arena.inner(cur).expand() {
+                            match child {
+                                Slot::Empty => {}
+                                Slot::Leaf(l) => {
+                                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                                    if rec.is_tombstone() {
+                                        return Err(FlatStateError::corrupt(
+                                            "tree leaf points at a tombstone",
+                                        ));
+                                    }
+                                    out.entry(rec.key).or_insert_with(|| Some(rec.into_blob()));
+                                }
+                                Slot::Inner(c) => stack.push(c),
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn collect_target_deletes(
+            st: &FlatState,
+            slot: Slot,
+            out: &mut std::collections::BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            match slot {
+                Slot::Empty => Ok(()),
+                Slot::Leaf(l) => {
+                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    out.entry(rec.key).or_insert(None);
+                    Ok(())
+                }
+                Slot::Inner(n) => {
+                    let mut stack = vec![n];
+                    while let Some(cur) = stack.pop() {
+                        for child in st.arena.inner(cur).expand() {
+                            match child {
+                                Slot::Empty => {}
+                                Slot::Leaf(l) => {
+                                    let rec = st.log.read(st.arena.leaf_loc(l))?;
+                                    if rec.is_tombstone() {
+                                        return Err(FlatStateError::corrupt(
+                                            "tree leaf points at a tombstone",
+                                        ));
+                                    }
+                                    out.entry(rec.key).or_insert(None);
+                                }
+                                Slot::Inner(c) => stack.push(c),
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn diff_slots(
+            st: &FlatState,
+            target_slot: Slot,
+            latest_slot: Slot,
+            out: &mut std::collections::BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            match (target_slot, latest_slot) {
+                (Slot::Empty, Slot::Empty) => Ok(()),
+                (Slot::Inner(a), Slot::Inner(b))
+                    if a == b || st.arena.inner(a).hash() == st.arena.inner(b).hash() =>
+                {
+                    Ok(())
+                }
+                (Slot::Leaf(a), Slot::Leaf(b))
+                    if a == b || st.arena.leaf_hash(a) == st.arena.leaf_hash(b) =>
+                {
+                    Ok(())
+                }
+                (Slot::Empty, b) => collect_latest_values(st, b, out),
+                (a, Slot::Empty) => collect_target_deletes(st, a, out),
+                (Slot::Leaf(a), Slot::Leaf(b)) => {
+                    let rec_b = st.log.read(st.arena.leaf_loc(b))?;
+                    if rec_b.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    let key_b = rec_b.key;
+                    out.entry(key_b).or_insert_with(|| Some(rec_b.into_blob()));
+                    let rec_a = st.log.read(st.arena.leaf_loc(a))?;
+                    if rec_a.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    if rec_a.key != key_b {
+                        out.entry(rec_a.key).or_insert(None);
+                    }
+                    Ok(())
+                }
+                (Slot::Inner(a), Slot::Inner(b)) => {
+                    let ca = st.arena.inner(a).expand();
+                    let cb = st.arena.inner(b).expand();
+                    for i in 0..16 {
+                        diff_slots(st, ca[i], cb[i], out)?;
+                    }
+                    Ok(())
+                }
+                (Slot::Inner(a), Slot::Leaf(b)) => {
+                    collect_latest_values(st, Slot::Leaf(b), out)?;
+                    collect_target_deletes(st, Slot::Inner(a), out)
+                }
+                (Slot::Leaf(a), Slot::Inner(b)) => {
+                    collect_latest_values(st, Slot::Inner(b), out)?;
+                    collect_target_deletes(st, Slot::Leaf(a), out)
+                }
+            }
+        }
+
+        let target_slot = if target_root == NIL {
+            Slot::Empty
+        } else {
+            Slot::Inner(target_root)
+        };
+        let latest_slot = if latest_root == NIL {
+            Slot::Empty
+        } else {
+            Slot::Inner(latest_root)
+        };
+        diff_slots(self, target_slot, latest_slot, &mut merged)?;
+        let merged_vec: Vec<(Key, Option<Vec<u8>>)> = merged.into_iter().collect();
+
+        // Always run preview_root_at before rollback so invalid blobs or duplicate keys
+        // are rejected even for unrecognized/empty headers.
+        let preview = self.preview_root_at(target_seq, &merged_vec)?;
+        if let Some(expected) = expected_root {
+            if preview != Some(expected) {
+                return Err(FlatStateError::invalid(format!(
+                    "rollback_and_replace_ledger preview root mismatch for seq {target_seq}"
+                )));
+            }
+        }
+
+        self.rollback_to_seq(target_seq, target_root_hash)?;
+        self.replace_latest_ledger(target_seq, header_raw, &merged_vec)
+    }
+
     fn apply_ledger_core<F>(
         &mut self,
         seq: u32,
@@ -4073,6 +4287,103 @@ mod tests {
             reopened.get(&k2).unwrap().as_deref(),
             Some(&[0xBBu8; 64][..])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_and_replace_ledger_switches_lower_seq_fork_and_rejects_bad_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville_rollback_replace_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.retention = 32;
+        cfg.hash_index = HashIndexMode::Full;
+        cfg.checkpoint_every = 0;
+
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let k3 = [0x33u8; 32];
+        let k4 = [0x44u8; 32];
+        let k5 = [0x55u8; 32];
+
+        st.apply_ledger(
+            1,
+            &[],
+            &[(k1, Some(vec![0x01; 48])), (k2, Some(vec![0x02; 48]))],
+        )
+        .unwrap();
+        st.apply_ledger(2, &[], &[(k3, Some(vec![0x03; 48]))])
+            .unwrap();
+        // Speculative branch: 3 -> 4 -> 5
+        st.apply_ledger(
+            3,
+            &[],
+            &[(k1, Some(vec![0x31; 48])), (k4, Some(vec![0x34; 48]))],
+        )
+        .unwrap();
+        st.apply_ledger(
+            4,
+            &[],
+            &[(k2, Some(vec![0x42; 48])), (k5, Some(vec![0x45; 48]))],
+        )
+        .unwrap();
+        let root_5 = st
+            .apply_ledger(5, &[], &[(k3, None), (k4, Some(vec![0x54; 48]))])
+            .unwrap();
+
+        // Build target alternate ledger 3_alt in a SHAMap:
+        // - k1 = 0x91 (differs from both 3_old and 5)
+        // - k2 = 0x42 (equals 5, differs from 3_old!)
+        // - k3 = absent (equals 5, differs from 3_old!)
+        // - k4 = absent (differs from 5)
+        // - k5 = 0x45 (equals 5, absent in 3_old!)
+        let mut alt = xrpl_shamap::SHAMap::new(xrpl_shamap::SHAMapKind::State);
+        alt.insert(k1, vec![0x91; 48]).unwrap();
+        alt.insert(k2, vec![0x42; 48]).unwrap();
+        alt.insert(k5, vec![0x45; 48]).unwrap();
+        alt.set_immutable();
+        let alt_root = alt.root_hash();
+
+        // Compute delta from current tip (seq 5) to alt (seq 3_alt), just like commit_flat_locked.
+        let changes_from_5 = st.diff_to_shamap(&alt).unwrap();
+
+        // Construct a 118-byte raw XRPL header with seq=3 and WRONG account_hash first.
+        let mut bad_hdr = vec![0u8; 118];
+        bad_hdr[0..4].copy_from_slice(&3u32.to_be_bytes());
+        bad_hdr[76..108].copy_from_slice(&[0xFFu8; 32]);
+        assert!(st
+            .rollback_and_replace_ledger(3, &bad_hdr, &changes_from_5)
+            .is_err());
+        // Must NOT have rolled back on root mismatch!
+        assert_eq!(st.latest_seq(), 5);
+        assert_eq!(st.root_hash(), root_5);
+
+        // Now pass the valid header for 3_alt.
+        let mut good_hdr = vec![0u8; 118];
+        good_hdr[0..4].copy_from_slice(&3u32.to_be_bytes());
+        good_hdr[76..108].copy_from_slice(&alt_root);
+        let installed_root = st
+            .rollback_and_replace_ledger(3, &good_hdr, &changes_from_5)
+            .unwrap();
+        assert_eq!(installed_root, alt_root);
+        assert_eq!(st.latest_seq(), 3);
+        assert_eq!(st.root_hash(), alt_root);
+        assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0x91u8; 48][..]));
+        assert_eq!(st.get(&k2).unwrap().as_deref(), Some(&[0x42u8; 48][..]));
+        assert_eq!(st.get(&k3).unwrap(), None);
+        assert_eq!(st.get(&k4).unwrap(), None);
+        assert_eq!(st.get(&k5).unwrap().as_deref(), Some(&[0x45u8; 48][..]));
+        st.verify_all().unwrap();
+
+        drop(st);
+        let reopened = FlatState::open(cfg).unwrap();
+        reopened.verify_all().unwrap();
+        assert_eq!(reopened.latest_seq(), 3);
+        assert_eq!(reopened.root_hash(), alt_root);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

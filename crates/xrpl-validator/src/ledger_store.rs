@@ -275,6 +275,7 @@ pub(crate) struct PreparedLedgerStore {
     needs_write: bool,
     already_validated: bool,
     allow_replace_latest: bool,
+    validated_seq: u32,
 }
 
 /// Staged same-sequence fork candidate awaiting explicit consensus LCL selection.
@@ -317,6 +318,7 @@ impl PreparedLedgerStore {
             needs_write,
             already_validated,
             allow_replace_latest,
+            validated_seq,
         } = self;
         let hash = header.hash256();
         let mut flat_retained = state_map.is_none();
@@ -332,6 +334,7 @@ impl PreparedLedgerStore {
                         smap,
                         &metrics,
                         allow_replace_latest,
+                        validated_seq,
                     )?;
                     flat_retained = retained;
                     staged_fork = staged;
@@ -473,6 +476,7 @@ fn commit_flat_locked(
     state: &SHAMap,
     metrics: &StorageMetrics,
     allow_replace_latest: bool,
+    validated_seq: u32,
 ) -> Result<(bool, Option<PendingFlatFork>), ValidatorError> {
     let mut flat = flat_lock
         .lock()
@@ -480,7 +484,30 @@ fn commit_flat_locked(
     let seq = header.ledger_seq;
     let current_seq = flat.latest_seq();
     if current_seq != 0 && seq < current_seq {
-        return Ok((flat.root_at(seq) == Some(header.account_hash), None));
+        if flat.root_at(seq) == Some(header.account_hash) {
+            return Ok((true, None));
+        }
+        // If `seq` is above our highest validated ledger and retained in Bonneville,
+        // `seq..=current_seq` are unvalidated speculative ledgers. Stage the delta so
+        // `switch_lcl` can roll back the speculative branch and install `seq` atomically.
+        if seq > validated_seq && flat.root_at(seq).is_some() {
+            let changes = flat.diff_to_shamap(state).map_err(flat_err)?;
+            let staged = PendingFlatFork {
+                header: header.clone(),
+                base_seq: current_seq,
+                base_root: flat.root_hash(),
+                changes,
+            };
+            tracing::debug!(
+                seq,
+                current_seq,
+                hash = %header.hash256(),
+                diff_entries = staged.changes.len(),
+                "staged lower-seq unvalidated Bonneville fork candidate without evicting active tip"
+            );
+            return Ok((false, Some(staged)));
+        }
+        return Ok((false, None));
     }
     if current_seq != 0 && seq == current_seq {
         if flat.root_at(seq) == Some(header.account_hash) {
@@ -901,7 +928,16 @@ impl LedgerManager {
 
         let store_metrics = Arc::new(StorageMetrics::default());
         let flat_retained = if let Some(flat_lock) = &flat {
-            commit_flat_locked(flat_lock, &header, None, &state_map, &store_metrics, true)?.0
+            commit_flat_locked(
+                flat_lock,
+                &header,
+                None,
+                &state_map,
+                &store_metrics,
+                true,
+                0,
+            )?
+            .0
         } else {
             false
         };
@@ -2463,6 +2499,7 @@ impl LedgerManager {
         empty_tx_map.set_immutable();
 
         let flat_retained = if let Some(flat_lock) = &self.flat {
+            let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
             commit_flat_locked(
                 flat_lock,
                 &header,
@@ -2470,6 +2507,7 @@ impl LedgerManager {
                 &state_map,
                 &self.store_metrics,
                 true,
+                validated_seq,
             )?
             .0
         } else {
@@ -2565,6 +2603,7 @@ impl LedgerManager {
             None
         };
 
+        let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
         Ok(PreparedLedgerStore {
             kind: StoreJobKind::Acquired,
             store: Arc::clone(&self.store),
@@ -2578,6 +2617,7 @@ impl LedgerManager {
             needs_write,
             already_validated,
             allow_replace_latest: false,
+            validated_seq,
         })
     }
 
@@ -2624,19 +2664,36 @@ impl LedgerManager {
         let seq = header.ledger_seq;
 
         if let Some(fork) = staged_fork {
-            self.staged_flat_forks
-                .retain(|_, f| f.header.ledger_seq >= self.lcl_seq.saturating_sub(16));
-            if self.staged_flat_forks.len() >= 32 {
-                if let Some(oldest_k) = self
-                    .staged_flat_forks
-                    .iter()
-                    .min_by_key(|(_, f)| f.header.ledger_seq)
-                    .map(|(k, _)| *k)
-                {
-                    self.staged_flat_forks.remove(&oldest_k);
+            let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
+            let live_base = self
+                .flat
+                .as_ref()
+                .and_then(|l| l.lock().ok())
+                .map(|g| (g.latest_seq(), g.root_hash()));
+            self.staged_flat_forks.retain(|_, f| {
+                let base_ok = live_base
+                    .is_none_or(|(bseq, broot)| f.base_seq == bseq && f.base_root == broot);
+                let val_ok =
+                    f.base_seq == f.header.ledger_seq || f.header.ledger_seq > validated_seq;
+                base_ok && val_ok
+            });
+            let fork_still_eligible = (fork.base_seq == fork.header.ledger_seq
+                || fork.header.ledger_seq > validated_seq)
+                && live_base
+                    .is_none_or(|(bseq, broot)| fork.base_seq == bseq && fork.base_root == broot);
+            if fork_still_eligible {
+                if self.staged_flat_forks.len() >= 32 {
+                    if let Some(oldest_k) = self
+                        .staged_flat_forks
+                        .iter()
+                        .min_by_key(|(_, f)| f.header.ledger_seq)
+                        .map(|(k, _)| *k)
+                    {
+                        self.staged_flat_forks.remove(&oldest_k);
+                    }
                 }
+                self.staged_flat_forks.insert(hash, fork);
             }
-            self.staged_flat_forks.insert(hash, fork);
             if seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW) {
                 self.cache_flat_tx(hash, header, tx_map);
             }
@@ -2725,6 +2782,16 @@ impl LedgerManager {
         let Some(fork) = self.staged_flat_forks.remove(&hash) else {
             return false;
         };
+        let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
+        if fork.base_seq > seq && seq <= validated_seq {
+            tracing::warn!(
+                %hash,
+                seq,
+                validated_seq,
+                "refusing staged lower-seq Bonneville rollback at or below validated_seq"
+            );
+            return false;
+        }
         let Some(flat_lock) = &self.flat else {
             return false;
         };
@@ -2734,10 +2801,24 @@ impl LedgerManager {
         if flat.latest_seq() != fork.base_seq || flat.root_hash() != fork.base_root {
             return false;
         }
+        if fork.base_seq > seq && !flat.can_rollback_to_seq(seq) {
+            drop(flat);
+            // Retryable compaction/relocation conflict: preserve the candidate.
+            self.staged_flat_forks.insert(hash, fork);
+            return false;
+        }
         let started = Instant::now();
         let header_raw = fork.header.encode_raw(false);
         let count = fork.changes.len();
-        match flat.replace_latest_ledger(seq, &header_raw, &fork.changes) {
+        let old_latest_seq = flat.latest_seq();
+        let res = if fork.base_seq == seq {
+            flat.replace_latest_ledger(seq, &header_raw, &fork.changes)
+        } else if fork.base_seq > seq {
+            flat.rollback_and_replace_ledger(seq, &header_raw, &fork.changes)
+        } else {
+            return false;
+        };
+        match res {
             Ok(_) => {
                 let new_root = flat.root_hash();
                 drop(flat);
@@ -2758,14 +2839,40 @@ impl LedgerManager {
                     seq,
                     diff_entries = count,
                     elapsed_ms,
-                    "installed staged Bonneville same-seq fork"
+                    "installed staged Bonneville fork"
                 );
                 true
             }
             Err(err) => {
+                let post_seq = flat.latest_seq();
+                let post_hdr = if post_seq != old_latest_seq {
+                    flat.header_at(post_seq)
+                        .and_then(|raw| LedgerHeader::decode_raw(raw, false).ok())
+                } else {
+                    None
+                };
+                drop(flat);
+                if post_seq != old_latest_seq {
+                    // Rollback committed before replacement failed: reconcile LCL to Bonneville.
+                    self.store_metrics
+                        .bonneville_latest_seq
+                        .store(post_seq, Ordering::Relaxed);
+                    if let Some(hdr) = post_hdr {
+                        let post_hash = hdr.hash256();
+                        self.lcl_seq = post_seq;
+                        self.lcl_hash = post_hash;
+                        self.seq_to_hash
+                            .retain(|&s, _| s <= post_seq || self.validated_seqs.contains(&s));
+                        if !self.validated_seqs.contains(&post_seq) {
+                            self.seq_to_hash.insert(post_seq, post_hash);
+                        }
+                    }
+                    self.staged_flat_forks.clear();
+                }
                 tracing::warn!(
                     %hash,
                     seq,
+                    post_seq,
                     %err,
                     "failed to install staged Bonneville fork"
                 );
@@ -2786,10 +2893,18 @@ impl LedgerManager {
             return true;
         }
         if let Some(fork) = self.staged_flat_forks.get(hash) {
-            if let Some(flat_lock) = &self.flat {
-                if let Ok(flat) = flat_lock.lock() {
-                    if flat.latest_seq() == fork.base_seq && flat.root_hash() == fork.base_root {
-                        return true;
+            let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
+            let val_ok = fork.base_seq == hdr.ledger_seq || hdr.ledger_seq > validated_seq;
+            if val_ok {
+                if let Some(flat_lock) = &self.flat {
+                    if let Ok(flat) = flat_lock.lock() {
+                        if flat.latest_seq() == fork.base_seq
+                            && flat.root_hash() == fork.base_root
+                            && (fork.base_seq == hdr.ledger_seq
+                                || flat.can_rollback_to_seq(hdr.ledger_seq))
+                        {
+                            return true;
+                        }
                     }
                 }
             }
@@ -3579,7 +3694,8 @@ mod h8_tests {
                 Some(&parent_pruned),
                 &child_full,
                 &metrics,
-                false
+                false,
+                0,
             )
             .unwrap()
             .0
@@ -3610,7 +3726,8 @@ mod h8_tests {
             Some(&child_full),
             &bad_pruned,
             &metrics,
-            false
+            false,
+            0,
         )
         .is_err());
 

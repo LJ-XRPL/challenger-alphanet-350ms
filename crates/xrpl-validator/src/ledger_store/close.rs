@@ -1178,6 +1178,7 @@ impl LedgerManager {
                         needs_write: true,
                         already_validated: false,
                         allow_replace_latest: false,
+                        validated_seq: self.validated_seqs.iter().next_back().copied().unwrap_or(0),
                     })
                 } else {
                     None
@@ -1209,6 +1210,7 @@ impl LedgerManager {
                         needs_write: true,
                         already_validated: false,
                         allow_replace_latest: !self.validated_seqs.contains(&closed_seq),
+                        validated_seq: self.validated_seqs.iter().next_back().copied().unwrap_or(0),
                     })
                 } else {
                     None
