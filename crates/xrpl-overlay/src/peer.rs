@@ -826,10 +826,25 @@ struct PeerControlLimiter {
     transaction_window: Option<(Instant, u32, usize)>,
     transactions_window: Option<(Instant, u32, usize)>,
     tx_admit_window: Option<(Instant, u32)>,
+    max_tx_admit_per_sec: u32,
     consensus_dedup: ConsensusDedupCache,
 }
 
 impl PeerControlLimiter {
+    fn with_max_tx_admit_per_sec(max_tx_admit_per_sec: u32) -> Self {
+        Self {
+            max_tx_admit_per_sec,
+            ..Self::default()
+        }
+    }
+
+    fn effective_max_tx_admit(&self) -> u32 {
+        if self.max_tx_admit_per_sec == 0 {
+            DEFAULT_MAX_TX_ADMIT_PER_SEC
+        } else {
+            self.max_tx_admit_per_sec
+        }
+    }
     fn check(slot: &mut Option<(Instant, u32)>, max_per_window: u32, window: Duration) -> bool {
         let now = Instant::now();
         match slot {
@@ -1001,23 +1016,30 @@ impl PeerControlLimiter {
     }
 
     fn allow_transactions(&mut self, bytes: usize) -> bool {
+        let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+        let max_frames = if high_tps { 512 } else { 128 };
+        let max_bytes = if high_tps {
+            32 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
         Self::check_frames_and_bytes(
             &mut self.transactions_window,
             bytes,
-            128,
-            16 * 1024 * 1024,
+            max_frames,
+            max_bytes,
             Duration::from_secs(1),
         )
     }
 
     fn take_tx_admit_budget(&mut self, requested: usize) -> usize {
-        const MAX_TX_ADMIT_PER_SEC: u32 = 2_048;
+        let max_per_sec = self.effective_max_tx_admit();
         let now = Instant::now();
         let (start, count) = match self.tx_admit_window {
             Some((s, c)) if now.duration_since(s) < Duration::from_secs(1) => (s, c),
             _ => (now, 0),
         };
-        let granted = requested.min(MAX_TX_ADMIT_PER_SEC.saturating_sub(count) as usize);
+        let granted = requested.min(max_per_sec.saturating_sub(count) as usize);
         self.tx_admit_window = Some((start, count.saturating_add(granted as u32)));
         granted
     }
@@ -1031,10 +1053,16 @@ impl PeerControlLimiter {
     }
 }
 
-/// Maximum transactions coalesced into a single outbound `TMTransactions` wire frame.
+/// Default per-peer inbound transaction admission cap per second (`2_048` tx/s).
+pub const DEFAULT_MAX_TX_ADMIT_PER_SEC: u32 = 2_048;
+/// Maximum transactions coalesced into a single outbound `TMTransactions` wire frame (Mainnet default).
 const MAX_OUTBOUND_TX_BATCH_COUNT: usize = 64;
-/// Maximum raw transaction payload bytes coalesced into a single outbound `TMTransactions` frame.
+/// Maximum raw transaction payload bytes coalesced into a single outbound `TMTransactions` frame (Mainnet default).
 const MAX_OUTBOUND_TX_BATCH_BYTES: usize = 256 * 1024;
+/// High-TPS sub-second outbound `TMTransactions` batch count cap.
+const HIGH_TPS_OUTBOUND_TX_BATCH_COUNT: usize = 128;
+/// High-TPS sub-second outbound `TMTransactions` batch byte cap (`512 KiB`).
+const HIGH_TPS_OUTBOUND_TX_BATCH_BYTES: usize = 512 * 1024;
 /// Default micro-linger window for coalescing outbound `TMTransaction` relays into `TMTransactions`.
 pub const DEFAULT_TX_BATCH_LINGER: Duration = Duration::from_millis(5);
 
@@ -2028,6 +2056,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) ping_timeout: Duration,
     pub(crate) write_queue_capacity: usize,
     pub(crate) tx_batch_linger: Duration,
+    pub(crate) max_tx_admit_per_sec: u32,
     pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
     pub(crate) pings_sent: Arc<AtomicU64>,
@@ -2076,7 +2105,11 @@ where
         .is_some_and(|ua| ua.starts_with("challenger/"));
     let bulk_cap = args.write_queue_capacity.max(8);
     let priority_cap = bulk_cap;
-    let tx_batch_cap = bulk_cap.max(64);
+    let tx_batch_cap = if args.max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC {
+        bulk_cap.max(1_024)
+    } else {
+        bulk_cap.max(64)
+    };
     let (priority_write_tx, priority_write_rx) = mpsc::channel::<Bytes>(priority_cap);
     let (bulk_write_tx, bulk_write_rx) = mpsc::channel::<Bytes>(bulk_cap);
     let (tx_batch_tx, tx_batch_rx) = mpsc::channel::<TMTransaction>(tx_batch_cap);
@@ -2113,6 +2146,7 @@ where
         args.ping_interval,
         args.ping_timeout,
         args.tx_batch_linger,
+        args.max_tx_admit_per_sec,
         peer_supports_tx_batch,
         info,
         priority_write_tx,
@@ -2152,6 +2186,7 @@ async fn run_peer_session<S>(
     ping_interval: Duration,
     ping_timeout: Duration,
     tx_batch_linger: Duration,
+    max_tx_admit_per_sec: u32,
     peer_supports_tx_batch: bool,
     info: Arc<RwLock<PeerInfo>>,
     write_tx: mpsc::Sender<Bytes>,
@@ -2234,6 +2269,17 @@ async fn run_peer_session<S>(
         const MAX_COALESCED_FRAMES: usize = 64;
         const MAX_COALESCED_BYTES: usize = 512 * 1024;
         let mut exit_reason: Option<&'static str> = None;
+        let high_tps = max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+        let max_batch_count = if high_tps {
+            HIGH_TPS_OUTBOUND_TX_BATCH_COUNT
+        } else {
+            MAX_OUTBOUND_TX_BATCH_COUNT
+        };
+        let max_batch_bytes = if high_tps {
+            HIGH_TPS_OUTBOUND_TX_BATCH_BYTES
+        } else {
+            MAX_OUTBOUND_TX_BATCH_BYTES
+        };
         let mut pending_txs: Vec<TMTransaction> = Vec::new();
         let mut pending_tx_bytes: usize = 0;
         let mut tx_linger_deadline: Option<tokio::time::Instant> = None;
@@ -2475,8 +2521,8 @@ async fn run_peer_session<S>(
                         let tx_deadline_expired = tx_linger_deadline
                             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
                         if tx_deadline_expired {
-                            while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                                && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                            while pending_txs.len() < max_batch_count
+                                && pending_tx_bytes < max_batch_bytes
                             {
                                 let Ok(next_tx) = tx_batch_rx.try_recv() else {
                                     break;
@@ -2504,8 +2550,7 @@ async fn run_peer_session<S>(
                             serviced_non_priority = true;
                             break;
                         }
-                        if pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                        if pending_txs.len() < max_batch_count && pending_tx_bytes < max_batch_bytes
                         {
                             match tx_batch_rx.try_recv() {
                                 Ok(tx) => {
@@ -2513,8 +2558,8 @@ async fn run_peer_session<S>(
                                         pending_tx_bytes.saturating_add(tx.raw_transaction.len());
                                     pending_txs.push(tx);
                                     if !tx_batch_linger.is_zero() {
-                                        while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                                        while pending_txs.len() < max_batch_count
+                                            && pending_tx_bytes < max_batch_bytes
                                         {
                                             let Ok(next_tx) = tx_batch_rx.try_recv() else {
                                                 break;
@@ -2525,8 +2570,8 @@ async fn run_peer_session<S>(
                                         }
                                     }
                                     if tx_batch_linger.is_zero()
-                                        || pending_txs.len() >= MAX_OUTBOUND_TX_BATCH_COUNT
-                                        || pending_tx_bytes >= MAX_OUTBOUND_TX_BATCH_BYTES
+                                        || pending_txs.len() >= max_batch_count
+                                        || pending_tx_bytes >= max_batch_bytes
                                     {
                                         if let Err(reason) = flush_tx_batch(
                                             peer_id,
@@ -2704,7 +2749,7 @@ async fn run_peer_session<S>(
                         break;
                     }
                 }
-                maybe_tx = tx_batch_rx.recv(), if pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES => {
+                maybe_tx = tx_batch_rx.recv(), if pending_txs.len() < max_batch_count && pending_tx_bytes < max_batch_bytes => {
                     let Some(tx) = maybe_tx else {
                         if let Err(reason) = flush_tx_batch(
                             peer_id,
@@ -2725,8 +2770,8 @@ async fn run_peer_session<S>(
                     pending_tx_bytes = pending_tx_bytes.saturating_add(tx.raw_transaction.len());
                     pending_txs.push(tx);
                     if !tx_batch_linger.is_zero() {
-                        while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                            && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                        while pending_txs.len() < max_batch_count
+                            && pending_tx_bytes < max_batch_bytes
                         {
                             let Ok(next_tx) = tx_batch_rx.try_recv() else {
                                 break;
@@ -2737,8 +2782,8 @@ async fn run_peer_session<S>(
                         }
                     }
                     if tx_batch_linger.is_zero()
-                        || pending_txs.len() >= MAX_OUTBOUND_TX_BATCH_COUNT
-                        || pending_tx_bytes >= MAX_OUTBOUND_TX_BATCH_BYTES
+                        || pending_txs.len() >= max_batch_count
+                        || pending_tx_bytes >= max_batch_bytes
                     {
                         if let Err(reason) = flush_tx_batch(
                             peer_id,
@@ -2765,8 +2810,8 @@ async fn run_peer_session<S>(
                         tokio::time::sleep_until(deadline).await;
                     }
                 }, if tx_linger_deadline.is_some() => {
-                    while pending_txs.len() < MAX_OUTBOUND_TX_BATCH_COUNT
-                        && pending_tx_bytes < MAX_OUTBOUND_TX_BATCH_BYTES
+                    while pending_txs.len() < max_batch_count
+                        && pending_tx_bytes < max_batch_bytes
                     {
                         let Ok(next_tx) = tx_batch_rx.try_recv() else {
                             break;
@@ -2900,7 +2945,7 @@ async fn run_peer_session<S>(
     });
 
     let mut pending_ping: Option<(u32, Instant)> = None;
-    let mut control_limiter = PeerControlLimiter::default();
+    let mut control_limiter = PeerControlLimiter::with_max_tx_admit_per_sec(max_tx_admit_per_sec);
     let mut read_buf_oversized = read_buf.capacity() > 1024 * 1024;
     let mut last_ping_sent: Option<Instant> = None;
     let tick_period = compute_tick_period(ping_interval, ping_timeout);

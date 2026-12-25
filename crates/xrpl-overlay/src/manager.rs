@@ -128,6 +128,9 @@ pub struct OverlayConfig {
     /// Whether to advertise and negotiate `txrr2=1` (Adaptive Push-Pull Compact Transaction
     /// Gossip) in `X-Protocol-Ctl` (default `true`).
     pub txrr2_enabled: bool,
+    /// Per-peer inbound transaction admission budget per second (default `2_048`).
+    /// Sub-second high-TPS networks raise this to support multi-thousand TPS fanout.
+    pub max_tx_admit_per_sec: u32,
 }
 
 impl OverlayConfig {
@@ -164,6 +167,7 @@ impl OverlayConfig {
             tx_relay_fanout: DEFAULT_TX_RELAY_FANOUT,
             tx_batch_linger: DEFAULT_TX_BATCH_LINGER,
             txrr2_enabled: true,
+            max_tx_admit_per_sec: crate::peer::DEFAULT_MAX_TX_ADMIT_PER_SEC,
         }
     }
 
@@ -1353,6 +1357,7 @@ async fn register_authenticated_peer(
                 ping_timeout: inner.config.ping_timeout,
                 write_queue_capacity: inner.config.write_queue_capacity,
                 tx_batch_linger: inner.config.tx_batch_linger,
+                max_tx_admit_per_sec: inner.config.max_tx_admit_per_sec,
                 event_tx: inner.event_tx.clone(),
                 table: Arc::clone(&inner.table),
                 pings_sent: Arc::clone(&inner.pings_sent),
@@ -2794,6 +2799,7 @@ mod tests {
                 ping_timeout: handle.inner.config.ping_timeout,
                 write_queue_capacity: handle.inner.config.write_queue_capacity,
                 tx_batch_linger: handle.inner.config.tx_batch_linger,
+                max_tx_admit_per_sec: handle.inner.config.max_tx_admit_per_sec,
                 event_tx: handle.inner.event_tx.clone(),
                 table: Arc::clone(&handle.inner.table),
                 pings_sent: Arc::clone(&handle.inner.pings_sent),

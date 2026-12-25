@@ -201,14 +201,18 @@ impl ValidatorNode {
         // On sub-second consensus networks (<1s target block time), disable pull-based
         // `txrr2=1` (20ms linger + 1 extra RTT = ~200ms across continents) and use 2ms
         // micro-batched push (`TMTransactions`) so bursts reach all validators in 0.5 RTT.
-        if cfg.consensus_parms_override.as_ref().is_some_and(|p| {
+        let is_subsecond = cfg.consensus_parms_override.as_ref().is_some_and(|p| {
             p.ledger_idle_interval_ms
                 .min(p.ledger_min_close_ms)
                 .saturating_add(p.ledger_min_consensus_ms)
                 < 1_000
-        }) {
+        });
+        if is_subsecond {
             overlay_cfg.txrr2_enabled = false;
             overlay_cfg.tx_batch_linger = Duration::from_millis(2);
+            overlay_cfg.max_tx_admit_per_sec = 16_384;
+            overlay_cfg.write_queue_capacity = overlay_cfg.write_queue_capacity.max(512);
+            overlay_cfg.event_channel_capacity = overlay_cfg.event_channel_capacity.max(2_048);
         }
         if let Some(header) = &lcl_header {
             overlay_cfg.closed_ledger = Some(lcl_hash);
@@ -290,7 +294,7 @@ impl ValidatorNode {
             OpenView::genesis(ledger_mgr.rules(), ledger_mgr.fees(), false)
         };
 
-        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        let (cmd_tx, cmd_rx) = mpsc::channel(if is_subsecond { 1_024 } else { 256 });
         let (admin_cmd_tx, admin_cmd_rx) = mpsc::channel(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
@@ -605,6 +609,7 @@ const TX_BATCH_SLICE_CAP: usize = 16;
 /// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
 /// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
 const OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 20;
+const SUBSECOND_OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 35;
 
 const LAST_VAL_FILENAME: &str = "last_validation.dat";
 const LAST_VAL_MAGIC: [u8; 4] = *b"XLV1";
@@ -2712,7 +2717,12 @@ impl NodeRuntime {
         self.refresh_flag_pseudo_txs();
 
         let replay_started = Instant::now();
-        let replay_budget = Duration::from_millis(OPEN_VIEW_REPLAY_BUDGET_MS);
+        let replay_budget_ms = if self.engine.parms().ledger_min_close_ms < 1_000 {
+            SUBSECOND_OPEN_VIEW_REPLAY_BUDGET_MS
+        } else {
+            OPEN_VIEW_REPLAY_BUDGET_MS
+        };
+        let replay_budget = Duration::from_millis(replay_budget_ms);
 
         if !self.deferred_txs.is_empty() || !self.held_txs.is_empty() {
             let pending = std::mem::take(&mut self.deferred_txs);
