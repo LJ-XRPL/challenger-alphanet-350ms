@@ -1645,12 +1645,14 @@ impl FlatState {
             )));
         }
 
-        // Determine the exact physical cut boundary from the first rolled-back journal entry
-        // that actually appended records (immune to empty `(0, 0)` target entries).
+        // Determine the exact physical cut boundary and exact set of whole segments written
+        // exclusively after `target_seq` (never treating earlier compacted output segments
+        // with higher IDs as rolled-back).
         let cut: Option<(u32, u64)> = entries[journal_idx + 1..]
             .iter()
             .find(|e| e.start != e.end)
             .map(|e| e.start);
+        let mut rolled_back_segs: std::collections::HashSet<u32> = std::collections::HashSet::new();
         if let Some((cut_seg, cut_off)) = cut {
             let Some(seg) = self.log.seg(cut_seg) else {
                 return Err(FlatStateError::invalid(format!(
@@ -1672,11 +1674,19 @@ impl FlatState {
                 }
             }
             for e in &entries[journal_idx + 1..] {
-                if e.start != e.end && (e.start < (cut_seg, cut_off) || e.end < e.start) {
-                    return Err(FlatStateError::invalid(format!(
-                        "rolled-back journal entry seq {} has non-monotonic log range",
-                        e.seq
-                    )));
+                if e.start != e.end {
+                    if e.start < (cut_seg, cut_off) || e.end < e.start {
+                        return Err(FlatStateError::invalid(format!(
+                            "rolled-back journal entry seq {} has non-monotonic log range",
+                            e.seq
+                        )));
+                    }
+                    if e.start.0 != cut_seg || cut_off == crate::log::SEG_HEADER_LEN {
+                        rolled_back_segs.insert(e.start.0);
+                    }
+                    if e.end.0 != cut_seg || cut_off == crate::log::SEG_HEADER_LEN {
+                        rolled_back_segs.insert(e.end.0);
+                    }
                 }
             }
         }
@@ -1712,20 +1722,12 @@ impl FlatState {
             }
         }
         let mut live_by_seg: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-        let mut rolled_back_segs: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for e in &entries[journal_idx + 1..] {
-            if e.start != e.end {
-                rolled_back_segs.insert(e.start.0);
-                rolled_back_segs.insert(e.end.0);
-            }
-        }
         for &l in &reachable_leaves {
             let loc = self.arena.leaf_loc(l);
             if let Some((cut_seg, cut_off)) = cut {
-                let in_cut_tail = loc.seg() == cut_seg && loc.off() >= cut_off;
-                let in_rolled_back_seg =
-                    loc.seg() > cut_seg && rolled_back_segs.contains(&loc.seg());
-                if in_cut_tail || in_rolled_back_seg {
+                if rolled_back_segs.contains(&loc.seg())
+                    || (loc.seg() == cut_seg && loc.off() >= cut_off)
+                {
                     return Err(FlatStateError::corrupt(format!(
                         "surviving leaf loc ({}, {}) falls inside rollback cut ({cut_seg}, {cut_off})",
                         loc.seg(),
@@ -1853,15 +1855,7 @@ impl FlatState {
             // Only unlink `cut_seg` (if truncated down to its header) and any higher-numbered
             // segments that actually contain rolled-back ledger ranges. Segments above `cut_seg`
             // created by background compaction carry surviving relocated leaves and MUST stay.
-            let mut remove_ids: Vec<u32> = self
-                .log
-                .ids()
-                .into_iter()
-                .filter(|&id| {
-                    (id == cut_seg && cut_off == crate::log::SEG_HEADER_LEN)
-                        || (id > cut_seg && rolled_back_segs.contains(&id))
-                })
-                .collect();
+            let mut remove_ids: Vec<u32> = rolled_back_segs.iter().copied().collect();
             remove_ids.sort_unstable();
             for id in remove_ids {
                 if let Err(e) = self.log.unlink_and_forget_segment(id) {
@@ -1878,8 +1872,8 @@ impl FlatState {
                 }
             }
             // Refresh exact live_bytes on surviving segments and restore `active` to `cut_seg`
-            // if it survived intact (or 0 if deleted / staged install failed so the next write
-            // rolls a fresh segment).
+            // if it survived intact (or 0 if `cut_seg` was unlinked or staged replacement failed,
+            // so the next write rolls a fresh segment rather than appending onto a compacted output segment).
             for id in self.log.ids() {
                 if let Some(seg) = self.log.seg_mut(id) {
                     seg.live_bytes = live_by_seg.get(&id).copied().unwrap_or(0);
@@ -2655,6 +2649,7 @@ impl FlatState {
         remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
         crate::checkpoint::remove_state_checkpoint_tmps(&self.cfg.dir);
         crate::compact::remove_compact_tmps(&self.cfg.dir);
+        crate::log::remove_rollback_tmps(&self.cfg.dir);
         for id in self.log.ids() {
             self.log.remove_segment(id)?;
         }
@@ -4426,6 +4421,128 @@ mod tests {
     }
 
     #[test]
+    fn rollback_to_seq_preserves_compacted_output_segments_when_active_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville_rollback_after_compact_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.retention = 4;
+        cfg.segment_bytes = 4096;
+        cfg.checkpoint_every = 0;
+
+        let k_keep = [0x11u8; 32];
+        let k_churn = [0x22u8; 32];
+        let k_active = [0x33u8; 32];
+        let k_fork = [0x44u8; 32];
+        let k_win = [0x55u8; 32];
+
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        // Fill segment 1 with live + soon-to-be-dead records and roll onto segment 2.
+        st.apply_ledger(
+            1,
+            &[],
+            &[
+                (k_keep, Some(vec![0xA1; 512])),
+                (k_churn, Some(vec![0xB1; 1500])),
+            ],
+        )
+        .unwrap();
+        st.apply_ledger(2, &[], &[(k_churn, Some(vec![0xB2; 1500]))])
+            .unwrap();
+        st.apply_ledger(3, &[], &[(k_active, Some(vec![0xC1; 1500]))])
+            .unwrap();
+        // Advance past retention=4 so ledgers 1..=2 are evicted and their `k_churn`
+        // records in segment 1 become dead while segment 2 remains active.
+        st.apply_ledger(4, &[], &[(k_churn, Some(vec![0xB3; 256]))])
+            .unwrap();
+        st.apply_ledger(5, &[], &[(k_churn, Some(vec![0xB4; 256]))])
+            .unwrap();
+        st.apply_ledger(6, &[], &[(k_active, Some(vec![0xC2; 256]))])
+            .unwrap();
+        let active_seg = st.log.active;
+        assert!(active_seg > 1, "expected rollover onto a second segment");
+
+        // Compact only sealed segment(s), keeping the lower-ID active segment open and
+        // attaching a higher-ID compacted output segment.
+        let stats = st
+            .compact_with(crate::CompactOptions {
+                min_dead_ratio: 0.1,
+                force_all: false,
+                min_reclaim_bytes: 0,
+                include_active_segment: false,
+            })
+            .unwrap();
+        assert!(stats.segments_compacted >= 1);
+        assert_eq!(st.log.active, active_seg);
+        let compacted_seg = *st
+            .log
+            .ids()
+            .iter()
+            .find(|&&id| id > active_seg)
+            .expect("compaction should attach a higher-ID output segment");
+
+        // Target ledger appended onto the lower-ID active segment.
+        let root_7 = st
+            .apply_ledger(7, &[], &[(k_active, Some(vec![0xC3; 512]))])
+            .unwrap();
+
+        // Dead fork appends to `active_seg` and rolls into a new segment above `compacted_seg`.
+        st.apply_ledger(8, &[], &[(k_fork, Some(vec![0xD1; 512]))])
+            .unwrap();
+        assert_eq!(st.log.active, active_seg);
+        st.apply_ledger(9, &[], &[(k_fork, Some(vec![0xD2; 2500]))])
+            .unwrap();
+        let fork_seg = st.log.active;
+        assert!(fork_seg > compacted_seg);
+
+        // Roll back to seq 7: compacted output segment must survive, fork segment unlinked,
+        // and `log.active` restored to `active_seg`.
+        assert_eq!(st.rollback_to_seq(7, root_7).unwrap(), 2);
+        assert_eq!(st.latest_seq(), 7);
+        assert_eq!(st.root_hash(), root_7);
+        assert!(st.log.seg(compacted_seg).is_some());
+        assert!(st.log.seg(fork_seg).is_none());
+        assert_eq!(st.log.active, active_seg);
+        assert_eq!(
+            st.get(&k_keep).unwrap().as_deref(),
+            Some(&[0xA1u8; 512][..])
+        );
+        assert_eq!(
+            st.get(&k_churn).unwrap().as_deref(),
+            Some(&[0xB4u8; 256][..])
+        );
+        assert_eq!(
+            st.get(&k_active).unwrap().as_deref(),
+            Some(&[0xC3u8; 512][..])
+        );
+        assert!(st.get(&k_fork).unwrap().is_none());
+        st.verify_all().unwrap();
+
+        // Subsequent writes and full reopen must succeed cleanly.
+        let root_8 = st
+            .apply_ledger(8, &[], &[(k_win, Some(vec![0xE1; 512]))])
+            .unwrap();
+        drop(st);
+
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 8);
+        assert_eq!(reopened.root_hash(), root_8);
+        assert_eq!(
+            reopened.get(&k_keep).unwrap().as_deref(),
+            Some(&[0xA1u8; 512][..])
+        );
+        assert_eq!(
+            reopened.get(&k_win).unwrap().as_deref(),
+            Some(&[0xE1u8; 512][..])
+        );
+        reopened.verify_all().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rollback_after_compaction_preserves_relocated_leaves_and_recovers() {
         let dir = std::env::temp_dir().join(format!(
             "bonneville-rollback-after-compaction-{}",
@@ -4546,6 +4663,38 @@ mod tests {
         assert_eq!(rebuilt.latest_seq(), 13);
         assert_eq!(rebuilt.root_hash(), final_root);
         assert!(rebuilt.get(&keys[1]).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_and_reset_empty_remove_orphaned_rollback_tmps() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville_rollback_tmp_cleanup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cfg = FlatStateConfig::new(&dir);
+        let orphan = dir.join("objects-000001.log.rollback.tmp");
+        {
+            let mut st = FlatState::create(cfg.clone()).unwrap();
+            st.apply_ledger(1, &[], &[([0x11u8; 32], Some(vec![0xAA; 32]))])
+                .unwrap();
+        }
+
+        std::fs::write(&orphan, b"stale rollback temp").unwrap();
+        assert!(orphan.exists());
+        let mut st = FlatState::open(cfg).unwrap();
+        assert!(!orphan.exists(), "open must remove orphaned rollback.tmp");
+
+        std::fs::write(&orphan, b"stale rollback temp").unwrap();
+        assert!(orphan.exists());
+        st.reset_empty().unwrap();
+        assert!(
+            !orphan.exists(),
+            "reset_empty must remove orphaned rollback.tmp"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
