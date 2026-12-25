@@ -468,6 +468,34 @@ impl ConsensusEngine {
         &self.config.parms
     }
 
+    /// Returns `true` if a newly received transaction should be admitted into the
+    /// currently open round's `tx_set`, or `false` if it falls inside the configured
+    /// `tx_cutover_before_close_ms` pre-close buffer (or the engine is not in `Open`).
+    ///
+    /// Uses the engine's own `PhaseState::Open` monotonic timer so the cutover origin
+    /// matches the consensus close timer exactly.
+    #[must_use]
+    pub fn should_admit_open_tx(&self, now_mono_ms: u64) -> bool {
+        let PhaseState::Open { open_time } = &self.phase_state else {
+            return false;
+        };
+        let cutover = self.config.parms.tx_cutover_before_close_ms;
+        if cutover == 0 {
+            return true;
+        }
+        let open_window = if self.open_txs.is_empty() && !self.config.parms.use_monotonic_idle_timer
+        {
+            self.config.parms.ledger_idle_interval_ms
+        } else {
+            self.config
+                .parms
+                .ledger_idle_interval_ms
+                .min(self.config.parms.ledger_min_close_ms)
+        };
+        let elapsed_ms = now_mono_ms.saturating_sub(open_time.start_ms());
+        elapsed_ms < open_window.saturating_sub(cutover)
+    }
+
     /// Returns the current close-time avalanche stage.
     #[must_use]
     pub const fn close_time_avalanche_state(&self) -> AvalancheState {

@@ -2,7 +2,6 @@
 
 use serde_json::{json, Value};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
-use xrpl_consensus::ConsensusPhase;
 #[cfg(test)]
 use xrpl_crypto::AccountId;
 use xrpl_crypto::Hash256;
@@ -135,15 +134,16 @@ impl NodeRuntime {
             }
             NodeCommand::Tx { params, reply } => {
                 let network_id = self.ledger_mgr.network_id().unwrap_or(0);
-                let validated_in_range =
-                    match crate::rpc::history::tx_lookup_validated_hashes(&self.ledger_mgr, &params)
-                    {
-                        Ok(v) => v,
-                        Err(err) => {
-                            let _ = reply.send(Err(err));
-                            return;
-                        }
-                    };
+                let validated_in_range = match crate::rpc::history::tx_lookup_validated_hashes(
+                    &self.ledger_mgr,
+                    &params,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
                 let store = self.ledger_mgr.tx_store();
                 let cache = std::sync::Arc::clone(&self.recent_tx_cache);
                 if validated_in_range.is_empty() {
@@ -173,14 +173,14 @@ impl NodeRuntime {
             }
             NodeCommand::AccountTx { params, reply } => {
                 let bounds = self.ledger_mgr.validated_seq_bounds();
-                let (start, end) = match crate::rpc::history::parse_account_tx_range(bounds, &params)
-                {
-                    Ok(range) => range,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
+                let (start, end) =
+                    match crate::rpc::history::parse_account_tx_range(bounds, &params) {
+                        Ok(range) => range,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
                 let network_id = self.ledger_mgr.network_id().unwrap_or(0);
                 let store = self.ledger_mgr.tx_store();
                 let cache = std::sync::Arc::clone(&self.recent_tx_cache);
@@ -231,9 +231,8 @@ impl NodeRuntime {
                     }
                     Ok(ResolvedStateTarget::OpenView { view, .. }) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(crate::rpc::history::account_info_from_view(
-                                &view, &params,
-                            ));
+                            let _ = reply
+                                .send(crate::rpc::history::account_info_from_view(&view, &params));
                         });
                     }
                     Ok(ResolvedStateTarget::LegacySnapshot {
@@ -242,11 +241,10 @@ impl NodeRuntime {
                         validated,
                     }) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(
-                                crate::rpc::history::account_info_from_legacy_snapshot(
+                            let _ =
+                                reply.send(crate::rpc::history::account_info_from_legacy_snapshot(
                                     &snap, is_open, validated, &params,
-                                ),
-                            );
+                                ));
                         });
                     }
                     Err(e) => {
@@ -304,9 +302,8 @@ impl NodeRuntime {
                     }
                     Ok(ResolvedStateTarget::OpenView { view, .. }) => {
                         tokio::task::spawn_blocking(move || {
-                            let _ = reply.send(crate::rpc::history::account_lines_from_view(
-                                &view, &params,
-                            ));
+                            let _ = reply
+                                .send(crate::rpc::history::account_lines_from_view(&view, &params));
                         });
                     }
                     Ok(ResolvedStateTarget::LegacySnapshot { snap, .. }) => {
@@ -1300,7 +1297,9 @@ impl NodeRuntime {
                                 .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
                             let (leaves, has_more) = snap
                                 .iter_leaves_after(None, MAX_LEDGER_INLINE_ACCOUNTS)
-                                .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?;
+                                .map_err(|e| {
+                                    RpcError::internal(format!("state read failed: {e}"))
+                                })?;
                             if has_more {
                                 return Err(RpcError::invalid_params(
                                     "ledger has too many state entries for inline accounts/full; use paginated ledger_data",
@@ -1418,60 +1417,61 @@ impl NodeRuntime {
             return;
         }
 
-        let target: Result<Option<(Hash256, bool)>, RpcError> =
-            if let Some(hash_val) = params.get("ledger_hash") {
-                match hash_val.as_str() {
-                    Some(hash_str) => match hash_str.parse::<Hash256>() {
-                        Ok(hash) => Ok(Some((hash, self.ledger_mgr.is_known_validated_hash(&hash)))),
-                        Err(_) => Err(RpcError::invalid_params("malformed ledger_hash")),
-                    },
-                    None => Err(RpcError::invalid_params("ledger_hash must be a string")),
+        let target: Result<Option<(Hash256, bool)>, RpcError> = if let Some(hash_val) =
+            params.get("ledger_hash")
+        {
+            match hash_val.as_str() {
+                Some(hash_str) => match hash_str.parse::<Hash256>() {
+                    Ok(hash) => Ok(Some((hash, self.ledger_mgr.is_known_validated_hash(&hash)))),
+                    Err(_) => Err(RpcError::invalid_params("malformed ledger_hash")),
+                },
+                None => Err(RpcError::invalid_params("ledger_hash must be a string")),
+            }
+        } else {
+            let resolve_seq = |seq: u32| -> Result<Option<(Hash256, bool)>, RpcError> {
+                if seq == 0 {
+                    return Err(RpcError::lgr_idx_malformed("ledger_index 0 is invalid"));
                 }
-            } else {
-                let resolve_seq = |seq: u32| -> Result<Option<(Hash256, bool)>, RpcError> {
-                    if seq == 0 {
-                        return Err(RpcError::lgr_idx_malformed("ledger_index 0 is invalid"));
-                    }
-                    let hash = self
-                        .ledger_mgr
-                        .hash_for_seq(seq)
-                        .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
-                    Ok(Some((hash, self.ledger_mgr.is_seq_validated(seq))))
-                };
-                match params.get("ledger_index") {
-                    None => Ok(None), // default "current" (open ledger)
-                    Some(Value::String(s)) => {
-                        if let Ok(seq) = s.parse::<u32>() {
-                            resolve_seq(seq)
-                        } else {
-                            match s.as_str() {
-                                "current" => Ok(None),
-                                "validated" => Ok(Some((self.ledger_mgr.validated().1, true))),
-                                "closed" => {
-                                    let (seq, hash) = self.ledger_mgr.lcl();
-                                    Ok(Some((hash, self.ledger_mgr.is_seq_validated(seq))))
-                                }
-                                other => Err(RpcError::lgr_idx_malformed(format!(
-                                    "unknown ledger_index `{other}`"
-                                ))),
-                            }
-                        }
-                    }
-                    Some(Value::Number(num)) => {
-                        if let Some(seq_u64) = num.as_u64() {
-                            match u32::try_from(seq_u64) {
-                                Ok(seq) => resolve_seq(seq),
-                                Err(_) => Err(RpcError::lgr_idx_malformed(
-                                    "ledger_index out of u32 range",
-                                )),
-                            }
-                        } else {
-                            Err(RpcError::lgr_idx_malformed("ledger_index must be >= 0"))
-                        }
-                    }
-                    Some(_) => Err(RpcError::lgr_idx_malformed("invalid ledger_index type")),
-                }
+                let hash = self
+                    .ledger_mgr
+                    .hash_for_seq(seq)
+                    .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+                Ok(Some((hash, self.ledger_mgr.is_seq_validated(seq))))
             };
+            match params.get("ledger_index") {
+                None => Ok(None), // default "current" (open ledger)
+                Some(Value::String(s)) => {
+                    if let Ok(seq) = s.parse::<u32>() {
+                        resolve_seq(seq)
+                    } else {
+                        match s.as_str() {
+                            "current" => Ok(None),
+                            "validated" => Ok(Some((self.ledger_mgr.validated().1, true))),
+                            "closed" => {
+                                let (seq, hash) = self.ledger_mgr.lcl();
+                                Ok(Some((hash, self.ledger_mgr.is_seq_validated(seq))))
+                            }
+                            other => Err(RpcError::lgr_idx_malformed(format!(
+                                "unknown ledger_index `{other}`"
+                            ))),
+                        }
+                    }
+                }
+                Some(Value::Number(num)) => {
+                    if let Some(seq_u64) = num.as_u64() {
+                        match u32::try_from(seq_u64) {
+                            Ok(seq) => resolve_seq(seq),
+                            Err(_) => {
+                                Err(RpcError::lgr_idx_malformed("ledger_index out of u32 range"))
+                            }
+                        }
+                    } else {
+                        Err(RpcError::lgr_idx_malformed("ledger_index must be >= 0"))
+                    }
+                }
+                Some(_) => Err(RpcError::lgr_idx_malformed("invalid ledger_index type")),
+            }
+        };
 
         match target {
             Err(e) => {
@@ -1763,7 +1763,9 @@ impl NodeRuntime {
                     let sle = snap
                         .get(&keylet.key.0)
                         .map_err(|e| RpcError::act_not_found(e.to_string()))?
-                        .map(|raw| deserialize(&raw).map_err(|e| RpcError::bad_syntax(e.to_string())))
+                        .map(|raw| {
+                            deserialize(&raw).map_err(|e| RpcError::bad_syntax(e.to_string()))
+                        })
                         .transpose()?
                         .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
                     let sl_sle = if include_signer_lists {
@@ -1913,7 +1915,7 @@ impl NodeRuntime {
             ApplyFlags::NONE
         };
 
-        let is_open_phase = self.engine.phase() == ConsensusPhase::Open;
+        let admit_current_round = self.should_admit_into_current_open_round();
         let apply_res = self
             .admit_transaction(tx_id, &raw_tx, &tx_obj, apply_flags)
             .map_err(|e| RpcError::invalid_transaction(format!("Execution error: {e}")))?;
@@ -1927,7 +1929,7 @@ impl NodeRuntime {
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
             self.deferred_txs
                 .insert(tx_id, (raw_tx.clone(), acct, seq_proxy));
-            if is_open_phase {
+            if admit_current_round {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
             kept = true;

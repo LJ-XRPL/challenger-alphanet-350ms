@@ -1666,6 +1666,9 @@ fn parse_consensus(lines: &[String]) -> Result<xrpl_consensus::ConsensusParms, V
             "av_min_rounds" => {
                 parms.av_min_rounds = parse_usize(key, val, 1, 10)?;
             }
+            "tx_cutover_before_close_ms" => {
+                parms.tx_cutover_before_close_ms = parse_u64(key, val, 0, 60_000)?;
+            }
             _ => {
                 return Err(ValidatorError::Config(format!(
                     "[consensus] unknown key `{key}`"
@@ -2304,6 +2307,7 @@ ledger_granularity_ms = 20
 ledger_abandon_consensus_ms = 10000
 av_min_consensus_time_ms = 350
 av_min_rounds = 1
+tx_cutover_before_close_ms = 70
 ";
         let cfg = ValidatorConfig::from_ini_str(ini, Path::new(".")).unwrap();
         let parms = cfg.consensus_parms_override.expect("consensus override");
@@ -2318,6 +2322,7 @@ av_min_rounds = 1
         assert_eq!(parms.ledger_abandon_consensus_ms, 10_000);
         assert_eq!(parms.av_min_consensus_time_ms, 350);
         assert_eq!(parms.av_min_rounds, 1);
+        assert_eq!(parms.tx_cutover_before_close_ms, 70);
 
         let bad_ini = "\
 [server]

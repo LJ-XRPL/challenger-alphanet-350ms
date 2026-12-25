@@ -188,6 +188,12 @@ impl ConsensusTimer {
         }
     }
 
+    /// Returns the monotonic anchor timestamp in milliseconds.
+    #[must_use]
+    pub const fn start_ms(&self) -> u64 {
+        self.start_ms
+    }
+
     /// Resets elapsed duration to `0` anchored at `now_mono_ms`.
     pub fn reset(&mut self, now_mono_ms: u64) {
         self.start_ms = now_mono_ms;

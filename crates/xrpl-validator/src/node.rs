@@ -2058,7 +2058,7 @@ impl NodeRuntime {
         }
         self.deferred_txs
             .insert(tx_id, (tx_msg.raw_transaction.clone(), acct, seq_proxy));
-        if is_open {
+        if self.should_admit_into_current_open_round() {
             let _ = self.engine.submit_open_tx(tx_msg.raw_transaction.clone());
         }
 
@@ -2074,6 +2074,13 @@ impl NodeRuntime {
             self.overlay.broadcast_transaction(relay).await
         };
         self.inc_tx("mtTRANSACTION", sent as u64);
+    }
+
+    /// Returns `true` if a newly received transaction should be admitted into the
+    /// currently closing round's `tx_set`, or `false` if it should wait in
+    /// `deferred_txs` for the next open ledger (pre-close tx cutover buffer).
+    pub(crate) fn should_admit_into_current_open_round(&self) -> bool {
+        self.engine.should_admit_open_tx(self.now_mono_ms())
     }
 
     async fn process_actions(&mut self, actions: Vec<ConsensusAction>) {

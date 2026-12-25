@@ -112,6 +112,13 @@ pub struct ConsensusParms {
     pub av_ct_consensus_pct: usize,
     /// Minimum establish rounds in an avalanche stage before advancing (`avMinRounds = 2`).
     pub av_min_rounds: usize,
+    /// Optional pre-close transaction cutover buffer in milliseconds (`0` = disabled).
+    ///
+    /// When `> 0`, transactions received within the final `tx_cutover_before_close_ms`
+    /// of the open ledger window are still immediately relayed over P2P and kept in
+    /// `deferred_txs`, but deferred into the next round's `tx_set` rather than the
+    /// closing round — avoiding cross-region tx-set disputes on sub-second networks.
+    pub tx_cutover_before_close_ms: u64,
     /// Unchanged establish rounds before a stuck dispute is considered stalled (`avStalledRounds = 4`).
     pub av_stalled_rounds: usize,
 
@@ -157,6 +164,7 @@ impl Default for ConsensusParms {
             av_min_consensus_time_ms: 5_000,
             av_ct_consensus_pct: 75,
             av_min_rounds: 2,
+            tx_cutover_before_close_ms: 0,
             av_stalled_rounds: 4,
             av_init_time_pct: 0,
             av_init_pct: 50,
@@ -202,6 +210,15 @@ impl ConsensusParms {
                 "`ledger_abandon_consensus_ms` ({}) must be >= `ledger_max_consensus_ms` ({})",
                 self.ledger_abandon_consensus_ms, self.ledger_max_consensus_ms
             ));
+        }
+        if self.tx_cutover_before_close_ms > 0 {
+            let open_floor = self.ledger_idle_interval_ms.min(self.ledger_min_close_ms);
+            if self.tx_cutover_before_close_ms >= open_floor {
+                return Err(format!(
+                    "`tx_cutover_before_close_ms` ({}) must be < min(ledger_idle_interval_ms, ledger_min_close_ms) ({open_floor})",
+                    self.tx_cutover_before_close_ms
+                ));
+            }
         }
         let min_block_ms = self
             .ledger_idle_interval_ms
