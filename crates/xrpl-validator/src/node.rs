@@ -87,7 +87,7 @@ const MAX_BULK_OVERLAY_QUEUE: usize = 4096;
 const MAX_BULK_OVERLAY_BURST: usize = 16;
 /// Maximum transactions admitted to the open/deferred transaction pool per round.
 pub(crate) const MAX_OPEN_TXS: usize = 1024;
-pub(crate) const SUBSECOND_MAX_OPEN_TXS: usize = 8192;
+pub(crate) const SUBSECOND_MAX_OPEN_TXS: usize = 32_768;
 /// Maximum FIFO-buffered closed ledger persistence jobs when `store_tx` is temporarily full.
 const MAX_PENDING_STORE_QUEUE: usize = 64;
 
@@ -612,7 +612,7 @@ const TX_BATCH_SLICE_CAP: usize = 16;
 /// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
 /// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
 const OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 20;
-const SUBSECOND_OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 35;
+const SUBSECOND_OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 60;
 
 const LAST_VAL_FILENAME: &str = "last_validation.dat";
 const LAST_VAL_MAGIC: [u8; 4] = *b"XLV1";
@@ -2151,6 +2151,8 @@ impl NodeRuntime {
             _ => return,
         }
         self.seen_txs.insert(tx_id);
+        self.ledger_mgr
+            .cache_tx_leaf(tx_id, &tx_msg.raw_transaction);
         if self.proposed_tx_tx.receiver_count() > 0 {
             if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) {
                 if let Some(obj) = tx_val.as_object_mut() {

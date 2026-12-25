@@ -668,6 +668,106 @@ impl OverlayHandle {
         self.relay_transaction(None, tx).await
     }
 
+    /// Broadcasts a batch of locally admitted [`TMTransaction`]s to all active peers,
+    /// acquiring the peer table lock once for the entire batch.
+    pub async fn broadcast_transactions(&self, txs: Vec<TMTransaction>) -> usize {
+        if txs.is_empty() {
+            return 0;
+        }
+        let mut prepared: Vec<(Hash256, TMTransaction, SeenPeers)> = Vec::with_capacity(txs.len());
+        for tx in txs {
+            let tx_hash = tx.transaction_id();
+            let known_peers = if let Some(dedup) = &self.inner.tx_dedup {
+                let peers = dedup.known_peers(&tx_hash.0);
+                dedup.mark_seen(tx_hash.0);
+                peers
+            } else {
+                SeenPeers::default()
+            };
+            prepared.push((tx_hash, tx, known_peers));
+        }
+        {
+            let cached: Vec<(Hash256, &[u8])> = prepared
+                .iter()
+                .map(|(h, tx, _)| (*h, tx.raw_transaction.as_slice()))
+                .collect();
+            record_txs_for_txrr2(&self.inner.recent_tx_cache, &self.inner.table, &cached);
+        }
+
+        let all_peers: Vec<(PeerId, bool, Option<Duration>, PeerHandle)> = {
+            let tbl = self.inner.table.read().expect("peer table lock poisoned");
+            tbl.by_id
+                .iter()
+                .map(|(&id, handle)| (id, handle.is_txrr2(), handle.latency(), handle.clone()))
+                .collect()
+        };
+        if all_peers.is_empty() {
+            return 0;
+        }
+
+        let fanout = self.inner.config.tx_relay_fanout;
+        let mut total_sent = 0usize;
+        for (tx_hash, tx, known_peers) in prepared {
+            let rot_seed = u64::from_le_bytes(tx_hash.0[..8].try_into().unwrap_or([0; 8])) as usize;
+            let mut txrr2_peers: Vec<(PeerId, Option<Duration>, &PeerHandle)> = Vec::new();
+            let mut legacy_peers: Vec<&PeerHandle> = Vec::new();
+            for (id, is_txrr2, lat, handle) in &all_peers {
+                if known_peers.contains(*id) {
+                    continue;
+                }
+                if *is_txrr2 {
+                    txrr2_peers.push((*id, *lat, handle));
+                } else {
+                    legacy_peers.push(handle);
+                }
+            }
+            if fanout > 0 && legacy_peers.len() > fanout {
+                let start = rot_seed % legacy_peers.len();
+                legacy_peers.rotate_left(start);
+                legacy_peers.truncate(fanout);
+            }
+            for handle in legacy_peers {
+                if handle.try_send_tx(tx.clone()).is_ok() {
+                    total_sent += 1;
+                }
+            }
+            if !txrr2_peers.is_empty() {
+                let eager_k = if fanout > 0 {
+                    TXRR2_EAGER_PUSH_K.min(fanout)
+                } else {
+                    TXRR2_EAGER_PUSH_K
+                };
+                if txrr2_peers.len() <= eager_k {
+                    for (_, _, handle) in txrr2_peers {
+                        if handle.try_send_tx(tx.clone()).is_ok() {
+                            total_sent += 1;
+                        }
+                    }
+                } else {
+                    txrr2_peers
+                        .sort_by_key(|(id, latency, _)| (latency.unwrap_or(Duration::MAX), *id));
+                    let low_rtt_count = (eager_k / 2).min(txrr2_peers.len());
+                    let rotated_count = eager_k.saturating_sub(low_rtt_count);
+                    let rest = &mut txrr2_peers[low_rtt_count..];
+                    if !rest.is_empty() {
+                        let start = rot_seed % rest.len();
+                        rest.rotate_left(start);
+                    }
+                    let eager_split = low_rtt_count + rotated_count;
+                    for (_, _, handle) in &txrr2_peers[..eager_split] {
+                        if handle.try_send_tx(tx.clone()).is_ok() {
+                            total_sent += 1;
+                        }
+                    }
+                    for (_, _, handle) in &txrr2_peers[eager_split..] {
+                        let _ = handle.enqueue_short_tx(tx_hash);
+                    }
+                }
+            }
+        }
+        total_sent
+    }
+
     /// Broadcasts a [`TMStatusChange`] to all active peers.
     pub async fn broadcast_status(&self, status: TMStatusChange) -> usize {
         self.broadcast(&PeerMessage::StatusChange(status)).await

@@ -840,7 +840,7 @@ impl LedgerManager {
                     network_id: cfg.network_id,
                     tx_sets_cache: HashMap::new(),
                     tx_sets_order: VecDeque::new(),
-                    tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
+                    tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 32_768),
                     validated_meta_path,
                     store_metrics: Arc::new(StorageMetrics::default()),
                     verified_sigs: Arc::new(Mutex::new(VerifiedSigCache::default())),
@@ -982,7 +982,7 @@ impl LedgerManager {
             network_id,
             tx_sets_cache: HashMap::new(),
             tx_sets_order: VecDeque::new(),
-            tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
+            tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 32_768),
             validated_meta_path,
             store_metrics,
             verified_sigs: Arc::new(Mutex::new(VerifiedSigCache::default())),
@@ -1338,7 +1338,7 @@ impl LedgerManager {
             network_id,
             tx_sets_cache: HashMap::new(),
             tx_sets_order: VecDeque::new(),
-            tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
+            tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 32_768),
             validated_meta_path,
             store_metrics,
             verified_sigs: Arc::new(Mutex::new(VerifiedSigCache::default())),
@@ -2994,6 +2994,13 @@ impl LedgerManager {
     /// Grafts matching subtrees from our `O(1)` content-addressed `TxSet` node cache
     /// (indexed from our open-ledger `TxSet` and recently acquired candidate sets) into a
     /// syncing candidate `TxSet` `SHAMap` so we only fetch missing transactions.
+    /// Indexes a single locally admitted transaction leaf into `tx_set_node_cache` so
+    /// `graft_tx_set` can satisfy candidate `TxSet` leaves locally without extra WAN RTTs.
+    pub fn cache_tx_leaf(&mut self, tx_id: Hash256, raw_tx: &[u8]) {
+        let _ = self.tx_set_node_cache.insert_leaf(tx_id.0, raw_tx.to_vec());
+    }
+
+    /// Grafts any matching cached `TxSet` subtrees or leaves into `target`.
     pub fn graft_tx_set(&self, target: &mut SHAMap) -> usize {
         target.graft_from_cache(&self.tx_set_node_cache)
     }

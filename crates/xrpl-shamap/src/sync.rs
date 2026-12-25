@@ -66,6 +66,19 @@ impl SHAMapNodeCache {
         self.index_inner(SHAMapNodeID::root(), &map.root);
     }
 
+    /// Indexes a single leaf directly into the cache (e.g. from P2P/RPC mempool admission)
+    /// so `graft_from_cache` can satisfy `LiTsCandidate` leaves locally without extra WAN RTTs.
+    /// Returns `false` and ignores the entry if `self.kind == SHAMapKind::TransactionNoMeta`
+    /// and the computed leaf hash does not match `key`.
+    pub fn insert_leaf(&mut self, key: [u8; 32], data: Vec<u8>) -> bool {
+        let leaf = Arc::new(LeafNode::new(self.kind, key, data));
+        if self.kind == SHAMapKind::TransactionNoMeta && leaf.hash != key {
+            return false;
+        }
+        self.insert_slot(CacheKey::Leaf(leaf.hash), BranchSlot::Leaf(leaf));
+        true
+    }
+
     fn insert_slot(&mut self, key: CacheKey, slot: BranchSlot) {
         if self.nodes.contains_key(&key) {
             return;

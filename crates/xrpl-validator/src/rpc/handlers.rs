@@ -2190,6 +2190,8 @@ impl NodeRuntime {
         let mut accepted_count = 0usize;
         let mut applied_count = 0usize;
         let max_open = self.effective_max_open_txs();
+        let now_s = u64::from(self.now_s());
+        let mut to_broadcast: Vec<TMTransaction> = Vec::with_capacity(total);
 
         for item in items {
             let admit_current_round = self.should_admit_into_current_open_round();
@@ -2266,36 +2268,31 @@ impl NodeRuntime {
                     continue;
                 }
             };
-            let mut broadcast = false;
             let mut kept = apply_res.ter == TER::TerQueued;
             let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
             if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < max_open {
                 self.seen_txs.insert(tx_id);
                 self.held_txs.remove(&tx_id);
+                self.ledger_mgr.cache_tx_leaf(tx_id, &raw_tx);
                 let (acct, seq_proxy) = tx_account_seq(&tx_obj);
                 self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
                 if admit_current_round {
                     let _ = self.engine.submit_open_tx(raw_tx.clone());
                 }
                 kept = true;
-                let sent = self
-                    .overlay
-                    .broadcast_transaction(TMTransaction {
-                        raw_transaction: raw_tx,
-                        status: TransactionStatus::TsNew,
-                        receive_timestamp: Some(u64::from(self.now_s())),
-                        deferred: Some(false),
-                    })
-                    .await;
-                self.inc_tx("mtTRANSACTION", sent as u64);
-                broadcast = sent > 0;
+                to_broadcast.push(TMTransaction {
+                    raw_transaction: raw_tx,
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: Some(now_s),
+                    deferred: Some(false),
+                });
             } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
                 if self.held_txs.len() < max_open {
                     self.held_txs.entry(tx_id).or_insert_with(|| (raw_tx, 6));
                 }
                 kept = self.held_txs.contains_key(&tx_id);
             }
-            let accepted = apply_res.applied || broadcast || kept;
+            let accepted = apply_res.applied || kept;
             if accepted {
                 accepted_count += 1;
             }
@@ -2309,6 +2306,11 @@ impl NodeRuntime {
                 "accepted": accepted,
                 "applied": apply_res.applied,
             }));
+        }
+
+        if !to_broadcast.is_empty() {
+            let sent = self.overlay.broadcast_transactions(to_broadcast).await;
+            self.inc_tx("mtTRANSACTION", sent as u64);
         }
 
         let (val_seq, _) = self.ledger_mgr.validated();
