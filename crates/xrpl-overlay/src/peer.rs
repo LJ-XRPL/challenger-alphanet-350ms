@@ -2103,6 +2103,7 @@ where
         .user_agent
         .as_deref()
         .is_some_and(|ua| ua.starts_with("challenger/"));
+    let peer_supports_txzstd = args.handshake.txzstd_enabled;
     let bulk_cap = args.write_queue_capacity.max(8);
     let priority_cap = bulk_cap;
     let tx_batch_cap = if args.max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC {
@@ -2148,6 +2149,7 @@ where
         args.tx_batch_linger,
         args.max_tx_admit_per_sec,
         peer_supports_tx_batch,
+        peer_supports_txzstd,
         info,
         priority_write_tx,
         priority_write_rx,
@@ -2188,6 +2190,7 @@ async fn run_peer_session<S>(
     tx_batch_linger: Duration,
     max_tx_admit_per_sec: u32,
     peer_supports_tx_batch: bool,
+    peer_supports_txzstd: bool,
     info: Arc<RwLock<PeerInfo>>,
     write_tx: mpsc::Sender<Bytes>,
     mut priority_write_rx: mpsc::Receiver<Bytes>,
@@ -2410,6 +2413,7 @@ async fn run_peer_session<S>(
             pending_tx_bytes: &mut usize,
             tx_linger_deadline: &mut Option<tokio::time::Instant>,
             use_tm_transactions: bool,
+            use_txzstd: bool,
             timeout: Duration,
             gossip_stats: &GossipStats,
         ) -> Result<(), &'static str> {
@@ -2423,25 +2427,23 @@ async fn run_peer_session<S>(
             let mut sent_tm_transactions_frame = false;
             let mut frame = BytesMut::new();
             if use_tm_transactions && batch_len > 1 {
-                let batch_msg = PeerMessage::Transactions(TMTransactions {
+                let batch_inner = TMTransactions {
                     transactions: batch,
-                });
-                if let Err(err) = batch_msg.encode_frame(&mut frame) {
+                };
+                if let Err(err) = batch_inner.encode_frame_zstd(use_txzstd, &mut frame) {
                     tracing::warn!(
                         %peer_id,
                         error = %err,
                         "failed to encode TMTransactions batch; falling back to individual TMTransaction frames"
                     );
                     frame.clear();
-                    if let PeerMessage::Transactions(TMTransactions { transactions }) = batch_msg {
-                        for tx in transactions {
-                            if let Err(e) = PeerMessage::Transaction(tx).encode_frame(&mut frame) {
-                                tracing::warn!(
-                                    %peer_id,
-                                    error = %e,
-                                    "dropped outbound TMTransaction that failed wire encoding"
-                                );
-                            }
+                    for tx in batch_inner.transactions {
+                        if let Err(e) = PeerMessage::Transaction(tx).encode_frame(&mut frame) {
+                            tracing::warn!(
+                                %peer_id,
+                                error = %e,
+                                "dropped outbound TMTransaction that failed wire encoding"
+                            );
                         }
                     }
                 } else {
@@ -2538,6 +2540,7 @@ async fn run_peer_session<S>(
                                 &mut pending_tx_bytes,
                                 &mut tx_linger_deadline,
                                 peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                peer_supports_txzstd,
                                 WRITE_TIMEOUT,
                                 &writer_gossip_stats,
                             )
@@ -2580,6 +2583,7 @@ async fn run_peer_session<S>(
                                             &mut pending_tx_bytes,
                                             &mut tx_linger_deadline,
                                             peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                            peer_supports_txzstd,
                                             WRITE_TIMEOUT,
                                             &writer_gossip_stats,
                                         )
@@ -2604,6 +2608,7 @@ async fn run_peer_session<S>(
                                         &mut pending_tx_bytes,
                                         &mut tx_linger_deadline,
                                         peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                        peer_supports_txzstd,
                                         WRITE_TIMEOUT,
                                         &writer_gossip_stats,
                                     )
@@ -2758,6 +2763,7 @@ async fn run_peer_session<S>(
                             &mut pending_tx_bytes,
                             &mut tx_linger_deadline,
                             peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                peer_supports_txzstd,
                             WRITE_TIMEOUT,
                             &writer_gossip_stats,
                         )
@@ -2792,6 +2798,7 @@ async fn run_peer_session<S>(
                             &mut pending_tx_bytes,
                             &mut tx_linger_deadline,
                             peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                peer_supports_txzstd,
                             WRITE_TIMEOUT,
                             &writer_gossip_stats,
                         )
@@ -2827,6 +2834,7 @@ async fn run_peer_session<S>(
                         &mut pending_tx_bytes,
                         &mut tx_linger_deadline,
                         peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                                peer_supports_txzstd,
                         WRITE_TIMEOUT,
                         &writer_gossip_stats,
                     )
@@ -2933,6 +2941,7 @@ async fn run_peer_session<S>(
                 &mut pending_tx_bytes,
                 &mut tx_linger_deadline,
                 peer_supports_tx_batch && !tx_batch_linger.is_zero(),
+                peer_supports_txzstd,
                 Duration::from_millis(250),
                 &writer_gossip_stats,
             )
