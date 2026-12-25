@@ -922,13 +922,17 @@ impl CloseLedgerJob {
                             "bonneville flat state lock poisoned".into(),
                         )
                     })?;
-                    let live_validated_seq = validated_tip_seq.load(Ordering::Acquire);
+                    let validated_seq = store_metrics
+                        .bonneville_validated_seq
+                        .load(Ordering::Acquire)
+                        .max(validated_tip_seq.load(Ordering::Acquire));
                     let header = if flat.latest_seq() == req.parent_header.ledger_seq
                         && flat.root_hash() == req.parent_header.account_hash
                     {
-                        if live_validated_seq >= closed_seq {
+                        if validated_seq > req.parent_header.ledger_seq {
                             return Err(ConsensusError::ExecutionFailed(format!(
-                                "refusing close of seq {closed_seq} at or below validated tip {live_validated_seq}"
+                                "refusing stale Bonneville close past validated seq {validated_seq} (parent seq {}, close seq {closed_seq})",
+                                req.parent_header.ledger_seq,
                             )));
                         }
                         // Fast path (normal ledger close): single-pass hash, tree update,
@@ -988,10 +992,10 @@ impl CloseLedgerJob {
                         if flat.root_at(closed_seq) == Some(header.account_hash) {
                             // Already present in Bonneville with the exact same account_hash.
                         } else if flat.latest_seq() > req.parent_header.ledger_seq {
-                            if live_validated_seq > req.parent_header.ledger_seq {
+                            if validated_seq > req.parent_header.ledger_seq {
                                 return Err(ConsensusError::ExecutionFailed(format!(
-                                    "refusing close rollback across validated ledger {live_validated_seq} (parent_seq={}, closed_seq={closed_seq})",
-                                    req.parent_header.ledger_seq
+                                    "refusing stale Bonneville rollback past validated seq {validated_seq} (parent seq {}, close seq {closed_seq})",
+                                    req.parent_header.ledger_seq,
                                 )));
                             }
                             // Multi-ledger (or same-seq) fork rollback: rewind Bonneville cleanly

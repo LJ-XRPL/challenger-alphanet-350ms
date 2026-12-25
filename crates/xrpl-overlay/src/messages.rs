@@ -843,10 +843,11 @@ impl TMTransactions {
         }
         encode_frame(MessageType::MtTransactions, &raw_bytes, dst)
     }
-    /// Decodes a `TMTransactions` protobuf payload with explicit control over whether
-    /// zstd-compressed `field 2` is permitted (must be negotiated via `txzstd=1`),
-    /// returning `(batch, decompressed_bytes)` so the peer edge can enforce a decompressed-byte
-    /// rate budget.
+    /// Decodes `TMTransactions` from protobuf bytes, returning `(batch, decompressed_bytes)`.
+    ///
+    /// When `allow_zstd` is `false`, any zstd-compressed field 2 is rejected.
+    /// `decompressed_bytes` is the total number of bytes produced by zstd decompression
+    /// (`0` for uncompressed field-1 payloads).
     pub fn decode_proto_with_options(
         bytes: &[u8],
         allow_zstd: bool,
@@ -867,7 +868,8 @@ impl TMTransactions {
                 2 => {
                     if !allow_zstd {
                         return Err(OverlayError::Protobuf(
-                            "unnegotiated zstd TMTransactions field 2".to_owned(),
+                            "unexpected zstd TMTransactions field 2 without txzstd=1 negotiation"
+                                .to_owned(),
                         ));
                     }
                     if saw_zstd_field {
@@ -942,7 +944,7 @@ impl ProtoMessage for TMTransactions {
     }
 
     fn decode_proto(bytes: &[u8]) -> Result<Self, OverlayError> {
-        Self::decode_proto_with_options(bytes, true).map(|(batch, _)| batch)
+        Self::decode_proto_with_options(bytes, true).map(|(msg, _)| msg)
     }
 }
 
@@ -3166,11 +3168,26 @@ mod repeated_cap_tests {
         bad_writer.write_bytes(2, b"not-valid-zstd");
         assert!(TMTransactions::decode_proto(&bad_writer.into_bytes()).is_err());
 
-        // Decompression bomb (> MAX_ZSTD_TX_BATCH_BYTES) must be rejected cleanly.
+        // Decompression bomb (> MAX_ZSTD_TX_BATCH_BYTES = 2 MiB) must be rejected cleanly.
+        assert_eq!(MAX_ZSTD_TX_BATCH_BYTES, 2 * 1024 * 1024);
         let zeros = vec![0u8; MAX_ZSTD_TX_BATCH_BYTES + 4096];
         let bomb = zstd::bulk::compress(&zeros, 1).unwrap();
         let mut bomb_writer = ProtoWriter::new();
         bomb_writer.write_bytes(2, &bomb);
         assert!(TMTransactions::decode_proto(&bomb_writer.into_bytes()).is_err());
+
+        // When txzstd=1 was not negotiated (`allow_zstd = false`), field 2 must be rejected,
+        // while uncompressed field 1 still succeeds with 0 decompressed bytes.
+        assert!(TMTransactions::decode_proto_with_options(&payload, false).is_err());
+        let (uncompressed_decoded, uncompressed_zstd_bytes) =
+            TMTransactions::decode_proto_with_options(&legacy_encoded, false).unwrap();
+        assert_eq!(uncompressed_decoded, batch);
+        assert_eq!(uncompressed_zstd_bytes, 0);
+
+        // When allowed, decode_proto_with_options reports the decompressed byte length.
+        let (zstd_decoded, zstd_decompressed_bytes) =
+            TMTransactions::decode_proto_with_options(&payload, true).unwrap();
+        assert_eq!(zstd_decoded, batch);
+        assert_eq!(zstd_decompressed_bytes, legacy_encoded.len());
     }
 }
