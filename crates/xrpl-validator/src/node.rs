@@ -87,6 +87,7 @@ const MAX_BULK_OVERLAY_QUEUE: usize = 4096;
 const MAX_BULK_OVERLAY_BURST: usize = 16;
 /// Maximum transactions admitted to the open/deferred transaction pool per round.
 pub(crate) const MAX_OPEN_TXS: usize = 1024;
+pub(crate) const SUBSECOND_MAX_OPEN_TXS: usize = 8192;
 /// Maximum FIFO-buffered closed ledger persistence jobs when `store_tx` is temporarily full.
 const MAX_PENDING_STORE_QUEUE: usize = 64;
 
@@ -478,6 +479,7 @@ impl ValidatorNode {
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
+            deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
@@ -573,6 +575,7 @@ pub(crate) struct NodeRuntime {
     open_started: Instant,
     establish_started: Option<Instant>,
     pub(crate) deferred_txs: BTreeMap<Hash256, (Vec<u8>, AccountId, SeqProxy)>,
+    deferred_slots: HashMap<(AccountId, SeqProxy), usize>,
     pub(crate) held_txs: BTreeMap<Hash256, (Vec<u8>, u8)>,
     pub(crate) tx_queue: TxQueue,
     pub(crate) seen_txs: RotatingSet<Hash256>,
@@ -2039,7 +2042,7 @@ impl NodeRuntime {
                 self.held_txs.remove(&tx_id);
             }
             Ok(r) if r.ter.is_ter_retry() => {
-                if self.held_txs.len() < 1024 {
+                if self.held_txs.len() < self.effective_max_open_txs() {
                     self.held_txs
                         .entry(tx_id)
                         .or_insert_with(|| (tx_msg.raw_transaction, 6));
@@ -2051,17 +2054,11 @@ impl NodeRuntime {
 
         let is_open = self.engine.phase() == ConsensusPhase::Open;
         let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-        if self.deferred_txs.len() >= MAX_OPEN_TXS {
+        if self.deferred_txs.len() >= self.effective_max_open_txs() {
             return;
         }
-        if !is_open {
-            let dup_slot = self
-                .deferred_txs
-                .values()
-                .any(|(_, e_acct, e_seq)| *e_acct == acct && *e_seq == seq_proxy);
-            if dup_slot {
-                return;
-            }
+        if !is_open && self.deferred_slots.contains_key(&(acct, seq_proxy)) {
+            return;
         }
         self.seen_txs.insert(tx_id);
         if self.proposed_tx_tx.receiver_count() > 0 {
@@ -2083,8 +2080,7 @@ impl NodeRuntime {
                 }
             }
         }
-        self.deferred_txs
-            .insert(tx_id, (tx_msg.raw_transaction.clone(), acct, seq_proxy));
+        self.insert_deferred_tx(tx_id, tx_msg.raw_transaction.clone(), acct, seq_proxy);
         if self.should_admit_into_current_open_round() {
             let _ = self.engine.submit_open_tx(tx_msg.raw_transaction.clone());
         }
@@ -2101,6 +2097,47 @@ impl NodeRuntime {
             self.overlay.broadcast_transaction(relay).await
         };
         self.inc_tx("mtTRANSACTION", sent as u64);
+    }
+
+    pub(crate) fn effective_max_open_txs(&self) -> usize {
+        if self.engine.parms().ledger_min_close_ms < 1_000 {
+            SUBSECOND_MAX_OPEN_TXS
+        } else {
+            MAX_OPEN_TXS
+        }
+    }
+
+    pub(crate) fn insert_deferred_tx(
+        &mut self,
+        tx_id: Hash256,
+        raw_tx: Vec<u8>,
+        acct: AccountId,
+        seq_proxy: SeqProxy,
+    ) {
+        if let Some((_, old_acct, old_seq)) =
+            self.deferred_txs.insert(tx_id, (raw_tx, acct, seq_proxy))
+        {
+            self.dec_deferred_slot(old_acct, old_seq);
+        }
+        *self.deferred_slots.entry((acct, seq_proxy)).or_insert(0) += 1;
+    }
+
+    fn remove_deferred_tx(&mut self, tx_id: &Hash256) -> Option<(Vec<u8>, AccountId, SeqProxy)> {
+        let removed = self.deferred_txs.remove(tx_id)?;
+        self.dec_deferred_slot(removed.1, removed.2);
+        Some(removed)
+    }
+
+    fn dec_deferred_slot(&mut self, acct: AccountId, seq_proxy: SeqProxy) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.deferred_slots.entry((acct, seq_proxy))
+        {
+            if *e.get() <= 1 {
+                e.remove();
+            } else {
+                *e.get_mut() -= 1;
+            }
+        }
     }
 
     /// Returns `true` if a newly received transaction should be admitted into the
@@ -2513,17 +2550,18 @@ impl NodeRuntime {
         match close_res {
             Ok((outcome, prepared)) => {
                 let closed = outcome.header;
+                let max_held = self.effective_max_open_txs();
                 for tx_id in &outcome.applied_txs {
-                    self.deferred_txs.remove(tx_id);
+                    self.remove_deferred_tx(tx_id);
                     self.held_txs.remove(tx_id);
                 }
                 for tx_id in &outcome.failed_txs {
-                    self.deferred_txs.remove(tx_id);
+                    self.remove_deferred_tx(tx_id);
                     self.held_txs.remove(tx_id);
                 }
                 for tx_id in &outcome.retried_txs {
-                    let removed_deferred = self.deferred_txs.remove(tx_id).map(|(raw, _, _)| raw);
-                    if !self.held_txs.contains_key(tx_id) && self.held_txs.len() < 1024 {
+                    let removed_deferred = self.remove_deferred_tx(tx_id).map(|(raw, _, _)| raw);
+                    if !self.held_txs.contains_key(tx_id) && self.held_txs.len() < max_held {
                         if let Some(raw_tx) = removed_deferred.or_else(|| {
                             done.req
                                 .as_ref()
@@ -2724,8 +2762,10 @@ impl NodeRuntime {
         };
         let replay_budget = Duration::from_millis(replay_budget_ms);
 
+        let max_held = self.effective_max_open_txs();
         if !self.deferred_txs.is_empty() || !self.held_txs.is_empty() {
             let pending = std::mem::take(&mut self.deferred_txs);
+            self.deferred_slots.clear();
             let held = std::mem::take(&mut self.held_txs);
 
             struct CandidateTx {
@@ -2781,10 +2821,14 @@ impl NodeRuntime {
                     // ledger instead of stalling the validator event loop.
                     match cand.held_ttl {
                         None => {
-                            self.deferred_txs
-                                .insert(cand.tx_id, (cand.raw_tx, cand.acct, cand.seq_proxy));
+                            self.insert_deferred_tx(
+                                cand.tx_id,
+                                cand.raw_tx,
+                                cand.acct,
+                                cand.seq_proxy,
+                            );
                         }
-                        Some(ttl) if self.held_txs.len() < 1024 => {
+                        Some(ttl) if self.held_txs.len() < max_held => {
                             self.held_txs.insert(cand.tx_id, (cand.raw_tx, ttl));
                         }
                         Some(_) => {}
@@ -2792,16 +2836,28 @@ impl NodeRuntime {
                     for rest in iter {
                         match rest.held_ttl {
                             None => {
-                                self.deferred_txs
-                                    .insert(rest.tx_id, (rest.raw_tx, rest.acct, rest.seq_proxy));
+                                self.insert_deferred_tx(
+                                    rest.tx_id,
+                                    rest.raw_tx,
+                                    rest.acct,
+                                    rest.seq_proxy,
+                                );
                             }
-                            Some(ttl) if self.held_txs.len() < 1024 => {
+                            Some(ttl) if self.held_txs.len() < max_held => {
                                 self.held_txs.insert(rest.tx_id, (rest.raw_tx, ttl));
                             }
                             Some(_) => {}
                         }
                     }
                     return promoted;
+                }
+                if cand.held_ttl.is_some() && self.deferred_txs.len() >= max_held {
+                    if let Some(ttl) = cand.held_ttl {
+                        if self.held_txs.len() < max_held {
+                            self.held_txs.insert(cand.tx_id, (cand.raw_tx, ttl));
+                        }
+                    }
+                    continue;
                 }
                 if self.tx_queue.escalated(&self.open_view, &cand.tx_obj) {
                     let _ = self.tx_queue.enqueue(
@@ -2819,9 +2875,8 @@ impl NodeRuntime {
                         if cand.held_ttl.is_some() && newly_seen {
                             promoted.push((cand.tx_id, cand.raw_tx.clone()));
                         }
-                        self.deferred_txs
-                            .insert(cand.tx_id, (cand.raw_tx, cand.acct, cand.seq_proxy));
-                    } else if res.ter.is_ter_retry() && self.held_txs.len() < 1024 {
+                        self.insert_deferred_tx(cand.tx_id, cand.raw_tx, cand.acct, cand.seq_proxy);
+                    } else if res.ter.is_ter_retry() && self.held_txs.len() < max_held {
                         match cand.held_ttl {
                             None => {
                                 self.held_txs.insert(cand.tx_id, (cand.raw_tx, 6));
@@ -2841,7 +2896,7 @@ impl NodeRuntime {
         }
         let mut drained = self.tx_queue.drain(&self.open_view).into_iter();
         while let Some((id, item, tx)) = drained.next() {
-            if replay_started.elapsed() >= replay_budget {
+            if replay_started.elapsed() >= replay_budget || self.deferred_txs.len() >= max_held {
                 self.tx_queue.requeue_unattempted(id, item);
                 for (rid, ritem, _) in drained {
                     self.tx_queue.requeue_unattempted(rid, ritem);
@@ -2861,7 +2916,7 @@ impl NodeRuntime {
                         promoted.push((id, item.raw.clone()));
                     }
                     let (acct, seq_proxy) = tx_account_seq(&tx);
-                    self.deferred_txs.insert(id, (item.raw, acct, seq_proxy));
+                    self.insert_deferred_tx(id, item.raw, acct, seq_proxy);
                 }
                 Ok(res) if res.ter.is_ter_retry() => self.tx_queue.retry(id, item),
                 _ => {}
@@ -3870,6 +3925,7 @@ mod tests {
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
+            deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),

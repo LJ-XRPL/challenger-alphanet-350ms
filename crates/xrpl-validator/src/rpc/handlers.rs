@@ -11,7 +11,7 @@ use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TER};
 
 use crate::error::{RpcError, ValidatorError};
 use crate::handle::NodeCommand;
-use crate::node::{tx_account_seq, NodeRuntime, MAX_OPEN_TXS};
+use crate::node::{tx_account_seq, NodeRuntime};
 
 enum ResolvedStateTarget {
     /// Lazy off-loop Bonneville `StateSnapshot` handle (no consensus-loop disk I/O or mutex lock).
@@ -1923,12 +1923,12 @@ impl NodeRuntime {
         let mut broadcast = false;
         let mut kept = apply_res.ter == TER::TerQueued;
         let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
-        if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < MAX_OPEN_TXS {
+        let max_open = self.effective_max_open_txs();
+        if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < max_open {
             self.seen_txs.insert(tx_id);
             self.held_txs.remove(&tx_id);
             let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-            self.deferred_txs
-                .insert(tx_id, (raw_tx.clone(), acct, seq_proxy));
+            self.insert_deferred_tx(tx_id, raw_tx.clone(), acct, seq_proxy);
             if admit_current_round {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
@@ -1945,7 +1945,7 @@ impl NodeRuntime {
             self.inc_tx("mtTRANSACTION", sent as u64);
             broadcast = sent > 0;
         } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
-            if self.held_txs.len() < 1024 {
+            if self.held_txs.len() < max_open {
                 self.held_txs
                     .entry(tx_id)
                     .or_insert_with(|| (raw_tx.clone(), 6));
