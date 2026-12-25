@@ -64,6 +64,20 @@ pub fn eff_close_time(close_time: u32, resolution: u8, parent_close_time: u32) -
     }
 }
 
+/// Computes the effective ledger close time for accelerated sub-second networks.
+///
+/// Preserves `0` as the disagreement sentinel. Otherwise rounds `close_time` to
+/// `resolution` and clamps to at least `parent_close_time` (monotonic non-decreasing)
+/// rather than `parent_close_time + 1`, preventing ledger close time from drifting
+/// ahead of wall-clock time when multiple ledgers close within a single second.
+#[must_use]
+pub fn eff_close_time_subsecond(close_time: u32, resolution: u8, parent_close_time: u32) -> u32 {
+    if close_time == 0 {
+        return 0;
+    }
+    round_close_time(close_time, resolution).max(parent_close_time)
+}
+
 /// Computes the next ledger's close-time resolution (`rippled::getNextLedgerTimeResolution`).
 ///
 /// - On disagreement (`!prev_agree`) at multiples of `1`: steps coarser toward `120s`.

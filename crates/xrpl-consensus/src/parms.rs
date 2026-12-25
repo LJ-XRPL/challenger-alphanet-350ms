@@ -83,6 +83,16 @@ pub struct ConsensusParms {
     /// Whether `phase_open` enforces `idle_interval_ms >= 2 * close_time_resolution`
     /// (`20s` at genesis `10s` resolution). Defaults to `true` for strict `rippled` parity.
     pub enforce_resolution_idle_floor: bool,
+    /// Whether `phase_open` measures idle time using the monotonic open-phase timer
+    /// (`open_time_ms`) instead of whole-second `(now_s - last_close_time) * 1000`.
+    /// Required for sub-second block times; defaults to `false` for strict `rippled` parity.
+    pub use_monotonic_idle_timer: bool,
+    /// Whether validators may emit multiple strictly-increasing ledger validations within
+    /// the same wall-clock second (`signing_time >= old_sign` instead of `>`).
+    /// Prevents `sign_time` from drifting past `validation_valid_wall_s` on sub-second
+    /// networks while `SeqEnforcer` still strictly enforces monotonic `ledger_seq`.
+    /// Defaults to `false` for strict `rippled` parity.
+    pub allow_subsecond_validation_signing_time: bool,
     /// Minimum duration of `Establish` phase before consensus (`1_950ms`).
     pub ledger_min_consensus_ms: u64,
     /// Maximum duration to pause for laggards or wait solo (`15_000ms`).
@@ -136,6 +146,8 @@ impl Default for ConsensusParms {
             min_consensus_pct: MIN_CONSENSUS_PCT,
             ledger_idle_interval_ms: 15_000,
             enforce_resolution_idle_floor: true,
+            use_monotonic_idle_timer: false,
+            allow_subsecond_validation_signing_time: false,
             ledger_min_consensus_ms: 1_950,
             ledger_max_consensus_ms: 15_000,
             ledger_min_close_ms: 2_000,
@@ -167,6 +179,55 @@ impl ConsensusParms {
             av_stuck_pct: 95,
             ..Self::default()
         }
+    }
+
+    /// Returns the effective establish-phase step period in milliseconds.
+    #[must_use]
+    pub fn effective_establish_step_ms(&self) -> u64 {
+        self.ledger_granularity_ms
+            .min(self.ledger_min_consensus_ms)
+            .max(1)
+    }
+
+    /// Validates internal ordering and sub-second consistency invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ledger_max_consensus_ms < self.ledger_min_consensus_ms {
+            return Err(format!(
+                "`ledger_max_consensus_ms` ({}) must be >= `ledger_min_consensus_ms` ({})",
+                self.ledger_max_consensus_ms, self.ledger_min_consensus_ms
+            ));
+        }
+        if self.ledger_abandon_consensus_ms < self.ledger_max_consensus_ms {
+            return Err(format!(
+                "`ledger_abandon_consensus_ms` ({}) must be >= `ledger_max_consensus_ms` ({})",
+                self.ledger_abandon_consensus_ms, self.ledger_max_consensus_ms
+            ));
+        }
+        let min_block_ms = self
+            .ledger_idle_interval_ms
+            .min(self.ledger_min_close_ms)
+            .saturating_add(self.ledger_min_consensus_ms);
+        if min_block_ms < 1_000 {
+            if self.enforce_resolution_idle_floor {
+                return Err(
+                    "sub-second consensus timing requires `enforce_resolution_idle_floor = false`"
+                        .to_owned(),
+                );
+            }
+            if !self.use_monotonic_idle_timer {
+                return Err(
+                    "sub-second consensus timing requires `use_monotonic_idle_timer = true`"
+                        .to_owned(),
+                );
+            }
+            if !self.allow_subsecond_validation_signing_time {
+                return Err(
+                    "sub-second consensus timing requires `allow_subsecond_validation_signing_time = true`"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Returns the [`AvalancheCutoff`] for the specified [`AvalancheState`].

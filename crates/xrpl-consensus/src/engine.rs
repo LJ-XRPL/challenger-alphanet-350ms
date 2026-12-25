@@ -16,8 +16,8 @@ use crate::error::ConsensusError;
 use crate::parms::{participants_needed, AvalancheState, ConsensusParms, ConsensusState};
 use crate::proposal::{PeerProposal, Proposal, SEQ_LEAVE};
 use crate::timing::{
-    eff_close_time, get_next_ledger_time_resolution, median_close_offset, round_close_time,
-    ConsensusCloseTimes, ConsensusTimer,
+    eff_close_time, eff_close_time_subsecond, get_next_ledger_time_resolution, median_close_offset,
+    round_close_time, ConsensusCloseTimes, ConsensusTimer,
 };
 use crate::validation::{SignedValidation, ValStatus, ValidationPayload, ValidationTracker};
 
@@ -144,12 +144,12 @@ pub fn check_consensus(
         return ConsensusState::MovedOn;
     }
 
+    let abandon_cap = parms
+        .ledger_abandon_consensus_ms
+        .max(parms.ledger_max_consensus_ms);
     let max_agree_time = prev_agree_time_ms
         .saturating_mul(parms.ledger_abandon_consensus_factor)
-        .clamp(
-            parms.ledger_max_consensus_ms,
-            parms.ledger_abandon_consensus_ms,
-        );
+        .clamp(parms.ledger_max_consensus_ms, abandon_cap);
 
     if curr_agree_time_ms > max_agree_time {
         return ConsensusState::Expired;
@@ -1104,7 +1104,11 @@ impl ConsensusEngine {
 
         if should_validate {
             if let Some((pk, sk)) = &self.config.validator_keys {
-                let sign_time = now_s.max(self.last_validation_time_s.saturating_add(1));
+                let sign_time = if self.config.parms.allow_subsecond_validation_signing_time {
+                    now_s.max(self.last_validation_time_s)
+                } else {
+                    now_s.max(self.last_validation_time_s.saturating_add(1))
+                };
                 let is_voting_ledger = ledger_seq.saturating_add(1).is_multiple_of(256);
                 let amendments = if is_voting_ledger && !validation_amendments.is_empty() {
                     Some(validation_amendments)
@@ -1493,7 +1497,11 @@ impl ConsensusEngine {
             self.prev_close_time_s
         };
 
-        let since_close_ms = (i64::from(now_s) - i64::from(last_close_time)).saturating_mul(1_000);
+        let since_close_ms = if self.config.parms.use_monotonic_idle_timer {
+            i64::try_from(open_time_ms).unwrap_or(i64::MAX)
+        } else {
+            (i64::from(now_s) - i64::from(last_close_time)).saturating_mul(1_000)
+        };
         let idle_interval_ms = if self.config.parms.enforce_resolution_idle_floor {
             self.config
                 .parms
@@ -1612,12 +1620,7 @@ impl ConsensusEngine {
             return;
         }
 
-        let step_ms = self
-            .config
-            .parms
-            .ledger_granularity_ms
-            .min(self.config.parms.ledger_min_consensus_ms)
-            .max(1);
+        let step_ms = self.config.parms.effective_establish_step_ms();
         if round_ms.saturating_sub(last_step_ms) >= step_ms {
             if let PhaseState::Establish(round) = &mut self.phase_state {
                 round.last_establish_step_ms = round_ms;
@@ -1664,7 +1667,21 @@ impl ConsensusEngine {
         round.consensus_fail = consensus_fail;
         let pos_close = round.position.close_time;
         let (close_time, close_time_agreed) = if pos_close == 0 {
-            (self.prev_ledger.close_time.saturating_add(1), false)
+            let fallback_ct = if self.config.parms.allow_subsecond_validation_signing_time {
+                self.prev_ledger.close_time
+            } else {
+                self.prev_ledger.close_time.saturating_add(1)
+            };
+            (fallback_ct, false)
+        } else if self.config.parms.allow_subsecond_validation_signing_time {
+            (
+                eff_close_time_subsecond(
+                    pos_close,
+                    self.close_resolution,
+                    self.prev_ledger.close_time,
+                ),
+                true,
+            )
         } else {
             (
                 eff_close_time(
@@ -3563,5 +3580,127 @@ mod tests {
 
         let _ = engine.timer_entry(101, 1_600);
         assert_eq!(engine.phase(), ConsensusPhase::Establish);
+    }
+
+    #[test]
+    fn subsecond_600_rounds_zero_signing_and_close_time_drift_and_no_clamp_panic() {
+        // H1 defensive check: even if a programmatic caller supplies inverted bounds,
+        // `check_consensus` must not panic.
+        let inverted = ConsensusParms {
+            ledger_max_consensus_ms: 5_000,
+            ledger_abandon_consensus_ms: 1_000,
+            ..ConsensusParms::default()
+        };
+        assert!(inverted.validate().is_err());
+        let _ = check_consensus(4, 4, 0, 0, 1_000, 10_000, false, &inverted, true);
+
+        // M3 + H2: run 600 real ConsensusEngine rounds at 350ms cadence (~210s wall clock)
+        // and verify neither signing_time nor ledger close_time drifts ahead of wall clock.
+        let (pk, sk) = make_key("subsec-engine-600");
+        let parms = ConsensusParms {
+            ledger_idle_interval_ms: 166,
+            enforce_resolution_idle_floor: false,
+            use_monotonic_idle_timer: true,
+            allow_subsecond_validation_signing_time: true,
+            ledger_min_close_ms: 166,
+            ledger_min_consensus_ms: 175,
+            ledger_max_consensus_ms: 1_500,
+            ledger_granularity_ms: 20,
+            ledger_abandon_consensus_ms: 10_000,
+            av_min_consensus_time_ms: 350,
+            av_min_rounds: 1,
+            ..ConsensusParms::rippled_modern()
+        };
+        assert!(parms.validate().is_ok());
+
+        let start_s = 10_000u32;
+        let mut genesis = make_genesis();
+        genesis.close_time = start_s;
+        genesis.close_time_resolution = 10;
+
+        let mut engine = ConsensusEngine::new(
+            ConsensusConfig {
+                validator_keys: Some((pk, sk)),
+                parms: parms.clone(),
+                trusted_unl: vec![pk],
+                proposing: true,
+                require_trusted_proposals: true,
+                validation_cookie: 7,
+                quorum_override: Some(1),
+            },
+            genesis.clone(),
+            start_s,
+            0,
+        );
+
+        let mut remote_tracker = ValidationTracker::new(vec![pk], parms);
+        remote_tracker.register_ledger_header(genesis);
+
+        let mut mono_ms = 0u64;
+        for round_idx in 0..600u32 {
+            // 1. Open -> Establish after 170ms monotonic
+            mono_ms += 170;
+            let now_s = start_s + (mono_ms / 1_000) as u32;
+            let _ = engine.timer_entry(now_s, mono_ms);
+            assert_eq!(
+                engine.phase(),
+                ConsensusPhase::Establish,
+                "round={round_idx}"
+            );
+
+            // 2. Establish -> CloseLedger after 180ms monotonic (350ms total)
+            mono_ms += 180;
+            let now_s = start_s + (mono_ms / 1_000) as u32;
+            let actions = engine.timer_entry(now_s, mono_ms);
+            let close_req = actions
+                .into_iter()
+                .find_map(|a| match a {
+                    ConsensusAction::CloseLedger(req) => Some(req),
+                    _ => None,
+                })
+                .expect("expected CloseLedger action");
+
+            // H2: close_time must stay within 10s (resolution) of wall clock, never +390s!
+            assert!(
+                close_req.close_time.abs_diff(now_s) <= 10,
+                "round={round_idx} close_time={} drifted from now_s={now_s}",
+                close_req.close_time
+            );
+
+            let mut closed = close_req.parent_header.clone();
+            closed.ledger_seq = close_req.parent_header.ledger_seq + 1;
+            closed.parent_hash = close_req.parent_header.hash;
+            closed.parent_close_time = close_req.parent_header.close_time;
+            closed.close_time = close_req.close_time;
+            closed.close_time_resolution = close_req.close_time_resolution;
+            closed.hash = xrpl_crypto::sha512_half(&closed.ledger_seq.to_be_bytes());
+
+            let val_actions = engine
+                .on_ledger_closed(now_s, mono_ms, closed.clone())
+                .unwrap();
+            let emitted_val = val_actions
+                .into_iter()
+                .find_map(|a| match a {
+                    ConsensusAction::BroadcastValidation(v) => Some(v),
+                    _ => None,
+                })
+                .expect("expected BroadcastValidation");
+
+            // Emitted signing_time must stay locked to wall clock (zero drift)
+            assert!(
+                emitted_val.signing_time.abs_diff(now_s) <= 1,
+                "round={round_idx} signing_time={} drifted from now_s={now_s}",
+                emitted_val.signing_time
+            );
+
+            remote_tracker.register_ledger_header(closed.clone());
+            assert_eq!(
+                remote_tracker.add(now_s, emitted_val),
+                ValStatus::Current,
+                "remote tracker must admit round={round_idx} validation"
+            );
+
+            let _ = engine.start_round(now_s, mono_ms, closed.hash256(), closed, &[], true);
+        }
     }
 }

@@ -12,8 +12,8 @@ use tracing::{debug, error, info, warn};
 use xrpl_codec::{deserialize, sf, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     AvalancheState, CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine,
-    ConsensusError, ConsensusMode, ConsensusParms, ConsensusPhase, PeerProposal, Proposal,
-    SeqProxy, SignedValidation, TxSet,
+    ConsensusError, ConsensusMode, ConsensusPhase, PeerProposal, Proposal, SeqProxy,
+    SignedValidation, TxSet,
 };
 use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
@@ -225,14 +225,10 @@ impl ValidatorNode {
             }
         }
 
-        let parms = cfg
-            .consensus_parms_override
-            .clone()
-            .unwrap_or_else(|| ConsensusParms {
-                ledger_idle_interval_ms: cfg.idle_interval_ms,
-                enforce_resolution_idle_floor: cfg.enforce_resolution_idle_floor,
-                ..ConsensusParms::rippled_modern()
-            });
+        let parms = cfg.effective_consensus_parms();
+        parms.validate().map_err(|msg| {
+            ValidatorError::Config(format!("invalid consensus parameters: {msg}"))
+        })?;
         let consensus_cfg = ConsensusConfig {
             validator_keys: validator_keys.clone(),
             parms,
@@ -811,7 +807,9 @@ impl NodeRuntime {
         if list_task.is_some() || !self.static_unl.is_empty() {
             self.refresh_validator_list();
         }
-        let tick_period = Duration::from_millis(CONSENSUS_TICK_MS);
+        let tick_ms =
+            (self.engine.parms().effective_establish_step_ms() / 2).clamp(5, CONSENSUS_TICK_MS);
+        let tick_period = Duration::from_millis(tick_ms);
         let mut next_tick = tokio::time::Instant::now();
         let mut consensus_burst: usize = 0;
         let mut ledger_data_burst: usize = 0;
@@ -822,11 +820,10 @@ impl NodeRuntime {
             }
             let now = tokio::time::Instant::now();
             // 1. Consensus timer tick always runs first. Skip missed ticks.
+            //    Do not reset overlay burst counters here so shorter sub-second ticks
+            //    cannot weaken event-loop fairness before returning to `tokio::select!`.
             if now >= next_tick {
                 next_tick = now + tick_period;
-                consensus_burst = 0;
-                ledger_data_burst = 0;
-                bulk_burst = 0;
                 let started = Instant::now();
                 self.on_tick().await;
                 self.record_handler_elapsed("tick", started);
@@ -3684,7 +3681,7 @@ mod tests {
     use xrpl_codec::{
         serialize, sign_transaction, transaction_id, STAmount, STObject, TransactionType,
     };
-    use xrpl_consensus::LedgerExecutor;
+    use xrpl_consensus::{ConsensusParms, LedgerExecutor};
     use xrpl_crypto::{KeyType, Seed};
 
     fn make_signed_payment(
@@ -5073,7 +5070,10 @@ mod tests {
         let actual = reply_rx.await.unwrap().unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual["ledger"]["closed"], Value::Bool(false));
-        assert_eq!(actual["ledger"]["transactions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            actual["ledger"]["transactions"].as_array().unwrap().len(),
+            1
+        );
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
