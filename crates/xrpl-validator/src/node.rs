@@ -1549,7 +1549,7 @@ impl NodeRuntime {
             }
             PeerMessage::Transactions(mut batch) if self.bootstrap.is_none() => {
                 let slice_cap = if self.engine.parms().ledger_min_close_ms < 1_000 {
-                    64
+                    256
                 } else {
                     TX_BATCH_SLICE_CAP
                 };
@@ -2872,36 +2872,77 @@ impl NodeRuntime {
                 held_ttl: Option<u8>,
             }
 
-            let mut candidates: Vec<CandidateTx> = Vec::with_capacity(pending.len() + held.len());
-            for (tx_id, (raw_tx, acct, seq_proxy)) in pending {
-                if let Ok(tx_obj) = deserialize(&raw_tx) {
-                    let sort_key = (acct.0, seq_proxy, false, tx_id);
-                    candidates.push(CandidateTx {
-                        sort_key,
-                        tx_id,
-                        raw_tx,
-                        acct,
-                        seq_proxy,
-                        tx_obj,
-                        held_ttl: None,
-                    });
+            let total_cands = pending.len() + held.len();
+            let mut candidates: Vec<CandidateTx> = if total_cands >= 16 {
+                use rayon::prelude::*;
+                let mut out: Vec<CandidateTx> = pending
+                    .into_par_iter()
+                    .filter_map(|(tx_id, (raw_tx, acct, seq_proxy))| {
+                        let tx_obj = deserialize(&raw_tx).ok()?;
+                        let sort_key = (acct.0, seq_proxy, false, tx_id);
+                        Some(CandidateTx {
+                            sort_key,
+                            tx_id,
+                            raw_tx,
+                            acct,
+                            seq_proxy,
+                            tx_obj,
+                            held_ttl: None,
+                        })
+                    })
+                    .collect();
+                let held_cands: Vec<CandidateTx> = held
+                    .into_par_iter()
+                    .filter_map(|(tx_id, (raw_tx, ttl))| {
+                        let tx_obj = deserialize(&raw_tx).ok()?;
+                        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                        let sort_key = (acct.0, seq_proxy, true, tx_id);
+                        Some(CandidateTx {
+                            sort_key,
+                            tx_id,
+                            raw_tx,
+                            acct,
+                            seq_proxy,
+                            tx_obj,
+                            held_ttl: Some(ttl),
+                        })
+                    })
+                    .collect();
+                out.extend(held_cands);
+                out
+            } else {
+                let mut out = Vec::with_capacity(total_cands);
+                for (tx_id, (raw_tx, acct, seq_proxy)) in pending {
+                    if let Ok(tx_obj) = deserialize(&raw_tx) {
+                        let sort_key = (acct.0, seq_proxy, false, tx_id);
+                        out.push(CandidateTx {
+                            sort_key,
+                            tx_id,
+                            raw_tx,
+                            acct,
+                            seq_proxy,
+                            tx_obj,
+                            held_ttl: None,
+                        });
+                    }
                 }
-            }
-            for (tx_id, (raw_tx, ttl)) in held {
-                if let Ok(tx_obj) = deserialize(&raw_tx) {
-                    let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                    let sort_key = (acct.0, seq_proxy, true, tx_id);
-                    candidates.push(CandidateTx {
-                        sort_key,
-                        tx_id,
-                        raw_tx,
-                        acct,
-                        seq_proxy,
-                        tx_obj,
-                        held_ttl: Some(ttl),
-                    });
+                for (tx_id, (raw_tx, ttl)) in held {
+                    if let Ok(tx_obj) = deserialize(&raw_tx) {
+                        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                        let sort_key = (acct.0, seq_proxy, true, tx_id);
+                        out.push(CandidateTx {
+                            sort_key,
+                            tx_id,
+                            raw_tx,
+                            acct,
+                            seq_proxy,
+                            tx_obj,
+                            held_ttl: Some(ttl),
+                        });
+                    }
                 }
-            }
+                out
+            };
             candidates.sort_by_key(|a| a.sort_key);
 
             let mut engine = TransactionEngine::new();
@@ -2962,8 +3003,21 @@ impl NodeRuntime {
                     );
                     continue;
                 }
-                if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, ApplyFlags::NONE) {
+                let replay_flags = if !is_pseudo_tx(&cand.tx_obj)
+                    && self
+                        .ledger_mgr
+                        .is_sig_verified(&cand.tx_id, self.open_view.rules())
+                {
+                    ApplyFlags::PREVERIFIED_SIG
+                } else {
+                    ApplyFlags::NONE
+                };
+                if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, replay_flags) {
                     if res.applied {
+                        if replay_flags == ApplyFlags::NONE && !is_pseudo_tx(&cand.tx_obj) {
+                            self.ledger_mgr
+                                .record_verified_sig(cand.tx_id, self.open_view.rules());
+                        }
                         let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
                         if cand.held_ttl.is_some() && newly_seen {

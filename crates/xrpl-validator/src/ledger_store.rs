@@ -1360,6 +1360,12 @@ impl LedgerManager {
         }
     }
 
+    pub(crate) fn is_sig_verified(&self, tx_id: &Hash256, rules: &Rules) -> bool {
+        self.verified_sigs
+            .lock()
+            .is_ok_and(|cache| cache.contains(*tx_id, rules.fingerprint()))
+    }
+
     fn cache_snapshot(&mut self, hash: Hash256, snap: LedgerSnapshot) {
         if !self.snapshots_by_hash.contains_key(&hash) {
             while self.snapshot_order.len() >= MAX_IN_MEMORY_SNAPSHOTS {

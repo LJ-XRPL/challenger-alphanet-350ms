@@ -1060,9 +1060,9 @@ const MAX_OUTBOUND_TX_BATCH_COUNT: usize = 64;
 /// Maximum raw transaction payload bytes coalesced into a single outbound `TMTransactions` frame (Mainnet default).
 const MAX_OUTBOUND_TX_BATCH_BYTES: usize = 256 * 1024;
 /// High-TPS sub-second outbound `TMTransactions` batch count cap.
-const HIGH_TPS_OUTBOUND_TX_BATCH_COUNT: usize = 128;
-/// High-TPS sub-second outbound `TMTransactions` batch byte cap (`512 KiB`).
-const HIGH_TPS_OUTBOUND_TX_BATCH_BYTES: usize = 512 * 1024;
+const HIGH_TPS_OUTBOUND_TX_BATCH_COUNT: usize = 256;
+/// High-TPS sub-second outbound `TMTransactions` batch byte cap (`1 MiB` raw; ~200 KiB with `txzstd=1`).
+const HIGH_TPS_OUTBOUND_TX_BATCH_BYTES: usize = 1024 * 1024;
 /// Default micro-linger window for coalescing outbound `TMTransaction` relays into `TMTransactions`.
 pub const DEFAULT_TX_BATCH_LINGER: Duration = Duration::from_millis(5);
 
@@ -2107,7 +2107,7 @@ where
     let bulk_cap = args.write_queue_capacity.max(8);
     let priority_cap = bulk_cap;
     let tx_batch_cap = if args.max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC {
-        bulk_cap.max(1_024)
+        bulk_cap.max(8_192)
     } else {
         bulk_cap.max(64)
     };
