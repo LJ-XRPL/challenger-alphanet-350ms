@@ -1023,14 +1023,18 @@ impl PeerControlLimiter {
         )
     }
 
-    fn allow_transactions(&mut self, bytes: usize) -> bool {
-        let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
-        let max_frames = if high_tps { 512 } else { 128 };
-        let max_bytes = if high_tps {
+    fn transactions_max_bytes(&self) -> usize {
+        if self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC {
             32 * 1024 * 1024
         } else {
             16 * 1024 * 1024
-        };
+        }
+    }
+
+    fn allow_transactions(&mut self, bytes: usize) -> bool {
+        let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+        let max_frames = if high_tps { 512 } else { 128 };
+        let max_bytes = self.transactions_max_bytes();
         Self::check_frames_and_bytes(
             &mut self.transactions_window,
             bytes,
@@ -1041,29 +1045,29 @@ impl PeerControlLimiter {
     }
 
     fn charge_transactions_extra_bytes(&mut self, extra_bytes: usize) -> bool {
-        const MAX_BYTES: usize = 16 * 1024 * 1024;
         if extra_bytes == 0 {
             return true;
         }
+        let max_bytes = self.transactions_max_bytes();
         let now = Instant::now();
         match &mut self.transactions_window {
             Some((start, _frames, total_bytes))
                 if now.duration_since(*start) < Duration::from_secs(1) =>
             {
                 let next = total_bytes.saturating_add(extra_bytes);
-                if next > MAX_BYTES {
-                    // Saturate the window byte budget so subsequent compressed frames in this
-                    // window are rejected pre-decode by `allow_transactions` instead of
-                    // repeatedly decompressing and failing post-decode.
-                    *total_bytes = MAX_BYTES;
+                if next > max_bytes {
+                    // Saturate the window byte budget (never lowering an already-higher total)
+                    // so subsequent compressed frames in this window are rejected pre-decode by
+                    // `allow_transactions` instead of repeatedly decompressing and failing.
+                    *total_bytes = (*total_bytes).max(max_bytes);
                     return false;
                 }
                 *total_bytes = next;
                 true
             }
             _ => {
-                if extra_bytes > MAX_BYTES {
-                    self.transactions_window = Some((now, 1, MAX_BYTES));
+                if extra_bytes > max_bytes {
+                    self.transactions_window = Some((now, 1, max_bytes));
                     return false;
                 }
                 self.transactions_window = Some((now, 1, extra_bytes));
@@ -7989,5 +7993,22 @@ mod tests {
         let mut fresh = PeerControlLimiter::default();
         assert!(!fresh.charge_transactions_extra_bytes(16 * 1024 * 1024 + 1));
         assert!(!fresh.allow_transactions(64));
+
+        // High-TPS mode (alphanet-350ms: 16,384 tx/s -> 32 MiB/s window) must accept up to 32 MiB
+        // and saturate at 32 MiB on overflow without ever refunding/lowering the byte counter.
+        let mut high_tps = PeerControlLimiter::with_max_tx_admit_per_sec(16_384);
+        for _ in 0..15 {
+            assert!(high_tps.allow_transactions(1024));
+            assert!(high_tps.charge_transactions_extra_bytes(2 * 1024 * 1024 - 1024));
+        }
+        assert!(high_tps.allow_transactions(1024));
+        assert!(high_tps.charge_transactions_extra_bytes(1024 * 1024 - 1024));
+        // 31 MiB consumed; next 2 MiB batch overflows 32 MiB and saturates to 32 MiB.
+        assert!(high_tps.allow_transactions(1024));
+        assert!(!high_tps.charge_transactions_extra_bytes(2 * 1024 * 1024 - 1024));
+        assert!(
+            !high_tps.allow_transactions(64),
+            "high-TPS saturated transactions_window must reject subsequent wire frames pre-decode"
+        );
     }
 }

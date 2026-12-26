@@ -2893,9 +2893,6 @@ impl LedgerManager {
         let staged_fork = staged_fork
             .filter(|fork| !self.fork_conflicts_with_validated(seq, &hash, fork.rollback_to_seq));
 
-        let staged_fork = staged_fork
-            .filter(|fork| !self.fork_conflicts_with_validated(seq, &hash, fork.rollback_to_seq));
-
         if let Some(fork) = staged_fork {
             self.staged_flat_forks
                 .retain(|_, f| f.header.ledger_seq >= self.lcl_seq.saturating_sub(16));

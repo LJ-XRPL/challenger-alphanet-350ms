@@ -77,19 +77,19 @@ const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
 /// Maximum queued consensus-priority overlay events before shedding excess traffic.
 const MAX_CONSENSUS_OVERLAY_QUEUE: usize = 2048;
 /// Maximum queued bytes for consensus-priority overlay events before shedding.
-const MAX_CONSENSUS_OVERLAY_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONSENSUS_OVERLAY_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum consecutive consensus overlay events processed before returning to `tokio::select!`.
 const MAX_CONSENSUS_OVERLAY_BURST: usize = 32;
 /// Maximum queued `LedgerData` replies (TxSet chunks & sync nodes) isolated from tx gossip.
 const MAX_LEDGER_DATA_OVERLAY_QUEUE: usize = 4096;
 /// Maximum queued bytes for `LedgerData` overlay events before shedding.
-const MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES: usize = 28 * 1024 * 1024;
+const MAX_LEDGER_DATA_OVERLAY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum consecutive `LedgerData` replies processed before re-checking consensus ticks/messages.
 const MAX_LEDGER_DATA_OVERLAY_BURST: usize = 16;
 /// Maximum queued non-consensus bulk overlay events (`Transaction`, `GetLedger`, etc.) before shedding.
 const MAX_BULK_OVERLAY_QUEUE: usize = 4096;
 /// Maximum queued bytes for non-consensus bulk overlay events before shedding.
-const MAX_BULK_OVERLAY_QUEUE_BYTES: usize = 28 * 1024 * 1024;
+const MAX_BULK_OVERLAY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum consecutive bulk overlay events processed before re-checking higher-priority lanes.
 const MAX_BULK_OVERLAY_BURST: usize = 16;
 /// Fixed-duration strike window and threshold for disconnecting peers flooding invalid/bad-signature txs.
