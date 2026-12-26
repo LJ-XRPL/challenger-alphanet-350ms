@@ -116,6 +116,7 @@ pub(crate) fn decode_and_preverify_submit_batch(
 ) -> Result<Vec<Result<PreverifiedSubmit, RpcError>>, RpcError> {
     use rayon::prelude::*;
 
+    let _api_version = crate::rpc::history::parse_api_version(params)?;
     let blobs = params
         .get("tx_blobs")
         .and_then(Value::as_array)
@@ -158,15 +159,18 @@ pub(crate) fn decode_and_preverify_submit_batch(
             let tx_id = transaction_id(&tx_obj).map_err(|e| {
                 RpcError::invalid_transaction(format!("Invalid transaction ID: {e}"))
             })?;
-            let preverified_rules = rules.as_ref().and_then(|r| {
-                if xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r)
-                    == TER::TesSuccess
-                {
-                    Some(r.clone())
-                } else {
-                    None
+            let preverified_rules = if let Some(r) = rules.as_ref() {
+                let sig_ter = xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r);
+                if sig_ter != TER::TesSuccess {
+                    return Err(RpcError::invalid_transaction(format!(
+                        "Signature verification failed: {}",
+                        sig_ter.token()
+                    )));
                 }
-            });
+                Some(r.clone())
+            } else {
+                None
+            };
             Ok(PreverifiedSubmit {
                 tx_blob_upper: String::new(),
                 raw_tx,
@@ -2193,17 +2197,24 @@ impl NodeRuntime {
         let now_s = u64::from(self.now_s());
         let mut to_broadcast: Vec<TMTransaction> = Vec::with_capacity(total);
 
-        for item in items {
+        for (idx, item) in items.into_iter().enumerate() {
+            if idx > 0 && idx % 32 == 0 {
+                tokio::task::yield_now().await;
+            }
             let admit_current_round = self.should_admit_into_current_open_round();
             let submit = match item {
                 Ok(s) => s,
                 Err(e) => {
-                    results.push(json!({
-                        "error": e.code,
+                    let mut entry = json!({
+                        "error": e.error,
                         "error_message": e.message,
                         "accepted": false,
                         "applied": false,
-                    }));
+                    });
+                    if let Some(code) = e.code {
+                        entry["error_code"] = json!(code);
+                    }
+                    results.push(entry);
                     continue;
                 }
             };

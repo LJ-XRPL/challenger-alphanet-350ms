@@ -825,6 +825,7 @@ struct PeerControlLimiter {
     replay_delta_response_window: Option<(Instant, u32, usize)>,
     transaction_window: Option<(Instant, u32, usize)>,
     transactions_window: Option<(Instant, u32, usize)>,
+    zstd_decompressed_window: Option<(Instant, u32, usize)>,
     tx_admit_window: Option<(Instant, u32)>,
     max_tx_admit_per_sec: u32,
     consensus_dedup: ConsensusDedupCache,
@@ -1026,6 +1027,23 @@ impl PeerControlLimiter {
         Self::check_frames_and_bytes(
             &mut self.transactions_window,
             bytes,
+            max_frames,
+            max_bytes,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn allow_zstd_decompressed_bytes(&mut self, decompressed_bytes: usize) -> bool {
+        let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+        let max_frames = if high_tps { 512 } else { 128 };
+        let max_bytes = if high_tps {
+            32 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
+        Self::check_frames_and_bytes(
+            &mut self.zstd_decompressed_window,
+            decompressed_bytes,
             max_frames,
             max_bytes,
             Duration::from_secs(1),
@@ -2988,6 +3006,7 @@ async fn run_peer_session<S>(
         txrr2_reader.as_mut(),
         &trusted_signers,
         Some(&consensus_dedup),
+        peer_supports_txzstd,
     )
     .await
     {
@@ -3088,6 +3107,7 @@ async fn run_peer_session<S>(
                             txrr2_reader.as_mut(),
                             &trusted_signers,
                             Some(&consensus_dedup),
+                            peer_supports_txzstd,
                         ).await {
                             disconnect_reason = reason;
                             break;
@@ -3526,6 +3546,7 @@ async fn process_buffered_frames(
         txrr2_reader,
         trusted_signers,
         None,
+        false,
     )
     .await
 }
@@ -3553,6 +3574,7 @@ async fn process_buffered_frames_with_dedup(
     mut txrr2_reader: Option<&mut Txrr2ReaderState>,
     trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
     consensus_dedup: Option<&SharedConsensusDedup>,
+    peer_supports_txzstd: bool,
 ) -> Result<(), String> {
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
@@ -3618,9 +3640,24 @@ async fn process_buffered_frames_with_dedup(
             continue;
         }
 
-        let mut msg = match PeerMessage::decode(msg_type, &payload) {
-            Ok(m) => m,
-            Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
+        let mut msg = match msg_type {
+            MessageType::MtTransactions => {
+                let (batch, decompressed_bytes) =
+                    TMTransactions::decode_proto_with_options(&payload, peer_supports_txzstd)
+                        .map_err(|e| format!("decode error for {}: {e}", msg_type.name()))?;
+                if decompressed_bytes > 0
+                    && !control_limiter.allow_zstd_decompressed_bytes(decompressed_bytes)
+                {
+                    return Err(
+                        "peer exceeded zstd TMTransactions decompressed byte budget".to_owned()
+                    );
+                }
+                PeerMessage::Transactions(batch)
+            }
+            _ => match PeerMessage::decode(msg_type, &payload) {
+                Ok(m) => m,
+                Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
+            },
         };
 
         enum PendingTxAdmit {

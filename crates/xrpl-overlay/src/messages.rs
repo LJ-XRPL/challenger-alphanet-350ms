@@ -804,8 +804,11 @@ impl ProtoMessage for TMTransaction {
     }
 }
 
-/// Maximum decompressed size accepted for a zstd-compressed `TMTransactions` payload (16 MiB).
-const MAX_ZSTD_TX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decompressed size accepted for a zstd-compressed `TMTransactions` payload (2 MiB).
+/// Senders cap raw batches at 1 MiB, so 2 MiB leaves 2x headroom while bounding CPU/RAM amplification.
+const MAX_ZSTD_TX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum zstd sliding window log (`2^21 = 2 MiB`) permitted for `TMTransactions` decompression.
+const MAX_ZSTD_TX_WINDOW_LOG: u32 = 21;
 
 /// Batched transaction relay (`mtTRANSACTIONS = 64`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -840,23 +843,20 @@ impl TMTransactions {
         }
         encode_frame(MessageType::MtTransactions, &raw_bytes, dst)
     }
-}
-
-impl ProtoMessage for TMTransactions {
-    const MESSAGE_TYPE: MessageType = MessageType::MtTransactions;
-
-    fn encode_proto(&self, writer: &mut ProtoWriter) {
-        for tx in &self.transactions {
-            writer.write_message(1, |sub| tx.encode_proto(sub));
-        }
-    }
-
-    fn decode_proto(bytes: &[u8]) -> Result<Self, OverlayError> {
+    /// Decodes a `TMTransactions` protobuf payload with explicit control over whether
+    /// zstd-compressed `field 2` is permitted (must be negotiated via `txzstd=1`),
+    /// returning `(batch, decompressed_bytes)` so the peer edge can enforce a decompressed-byte
+    /// rate budget.
+    pub fn decode_proto_with_options(
+        bytes: &[u8],
+        allow_zstd: bool,
+    ) -> Result<(Self, usize), OverlayError> {
         use std::io::Read;
 
         let mut reader = ProtoReader::new(bytes);
         let mut transactions = Vec::new();
         let mut saw_zstd_field = false;
+        let mut decompressed_bytes = 0usize;
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
                 1 => {
@@ -865,6 +865,11 @@ impl ProtoMessage for TMTransactions {
                     transactions.push(TMTransaction::decode_proto(sub)?);
                 }
                 2 => {
+                    if !allow_zstd {
+                        return Err(OverlayError::Protobuf(
+                            "unnegotiated zstd TMTransactions field 2".to_owned(),
+                        ));
+                    }
                     if saw_zstd_field {
                         return Err(OverlayError::Protobuf(
                             "duplicate zstd TMTransactions field 2".to_owned(),
@@ -872,9 +877,19 @@ impl ProtoMessage for TMTransactions {
                     }
                     saw_zstd_field = true;
                     let compressed = reader.read_bytes(wt)?;
-                    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|e| {
-                        OverlayError::Protobuf(format!("invalid zstd TMTransactions payload: {e}"))
-                    })?;
+                    let mut decoder =
+                        zstd::stream::read::Decoder::new(compressed).map_err(|e| {
+                            OverlayError::Protobuf(format!(
+                                "invalid zstd TMTransactions payload: {e}"
+                            ))
+                        })?;
+                    decoder
+                        .window_log_max(MAX_ZSTD_TX_WINDOW_LOG)
+                        .map_err(|e| {
+                            OverlayError::Protobuf(format!(
+                                "failed to configure zstd window_log_max: {e}"
+                            ))
+                        })?;
                     let mut decompressed = Vec::new();
                     decoder
                         .take(MAX_ZSTD_TX_BATCH_BYTES as u64 + 1)
@@ -889,6 +904,7 @@ impl ProtoMessage for TMTransactions {
                             "zstd TMTransactions payload exceeds {MAX_ZSTD_TX_BATCH_BYTES} bytes"
                         )));
                     }
+                    decompressed_bytes = decompressed.len();
                     let mut inner = ProtoReader::new(&decompressed);
                     while let Some((inner_field, inner_wt)) = inner.read_tag()? {
                         match inner_field {
@@ -901,14 +917,32 @@ impl ProtoMessage for TMTransactions {
                                 let sub = inner.read_bytes(inner_wt)?;
                                 transactions.push(TMTransaction::decode_proto(sub)?);
                             }
-                            _ => inner.skip_field(inner_wt)?,
+                            _ => {
+                                return Err(OverlayError::Protobuf(format!(
+                                    "unexpected field {inner_field} in zstd TMTransactions payload"
+                                )));
+                            }
                         }
                     }
                 }
                 _ => reader.skip_field(wt)?,
             }
         }
-        Ok(Self { transactions })
+        Ok((Self { transactions }, decompressed_bytes))
+    }
+}
+
+impl ProtoMessage for TMTransactions {
+    const MESSAGE_TYPE: MessageType = MessageType::MtTransactions;
+
+    fn encode_proto(&self, writer: &mut ProtoWriter) {
+        for tx in &self.transactions {
+            writer.write_message(1, |sub| tx.encode_proto(sub));
+        }
+    }
+
+    fn decode_proto(bytes: &[u8]) -> Result<Self, OverlayError> {
+        Self::decode_proto_with_options(bytes, true).map(|(batch, _)| batch)
     }
 }
 
@@ -3102,8 +3136,23 @@ mod repeated_cap_tests {
             "expected zstd compression on 16-tx batch, got {} bytes",
             payload.len()
         );
-        let decoded = TMTransactions::decode_proto(&payload).unwrap();
+        let (decoded, decompressed_bytes) =
+            TMTransactions::decode_proto_with_options(&payload, true).unwrap();
         assert_eq!(decoded, batch);
+        assert!(decompressed_bytes > 3800);
+
+        // Unnegotiated peer must reject field 2 cleanly.
+        assert!(TMTransactions::decode_proto_with_options(&payload, false).is_err());
+
+        // Unknown inner fields inside zstd payload must be rejected cleanly (anti-CPU-amplification).
+        let mut unknown_inner = ProtoWriter::new();
+        unknown_inner.write_bytes(9, &vec![0x42; 1024]);
+        let unknown_zstd = zstd::bulk::compress(&unknown_inner.into_bytes(), 1).unwrap();
+        let mut unknown_writer = ProtoWriter::new();
+        unknown_writer.write_bytes(2, &unknown_zstd);
+        assert!(
+            TMTransactions::decode_proto_with_options(&unknown_writer.into_bytes(), true).is_err()
+        );
 
         // Duplicate field 2 must be rejected cleanly.
         let mut dup_writer = ProtoWriter::new();

@@ -131,6 +131,7 @@ pub(crate) struct CloseLedgerJob {
     parent_snap: Option<LedgerSnapshot>,
     flat_snap: Option<Arc<StateSnapshot>>,
     flat: Option<Arc<Mutex<FlatState>>>,
+    validated_tip_seq: Arc<AtomicU32>,
     store_metrics: Arc<StorageMetrics>,
     verified_sigs: Arc<Mutex<VerifiedSigCache>>,
     amendment_table: AmendmentTable,
@@ -168,6 +169,7 @@ impl CloseLedgerJob {
             parent_snap: parent_snap_opt,
             flat_snap: flat_snap_opt,
             flat,
+            validated_tip_seq,
             store_metrics,
             verified_sigs,
             amendment_table,
@@ -920,9 +922,15 @@ impl CloseLedgerJob {
                             "bonneville flat state lock poisoned".into(),
                         )
                     })?;
+                    let live_validated_seq = validated_tip_seq.load(Ordering::Acquire);
                     let header = if flat.latest_seq() == req.parent_header.ledger_seq
                         && flat.root_hash() == req.parent_header.account_hash
                     {
+                        if live_validated_seq >= closed_seq {
+                            return Err(ConsensusError::ExecutionFailed(format!(
+                                "refusing close of seq {closed_seq} at or below validated tip {live_validated_seq}"
+                            )));
+                        }
                         // Fast path (normal ledger close): single-pass hash, tree update,
                         // header finalization, and durable commit without preview+rollback.
                         let mut built_header = None;
@@ -980,6 +988,12 @@ impl CloseLedgerJob {
                         if flat.root_at(closed_seq) == Some(header.account_hash) {
                             // Already present in Bonneville with the exact same account_hash.
                         } else if flat.latest_seq() > req.parent_header.ledger_seq {
+                            if live_validated_seq > req.parent_header.ledger_seq {
+                                return Err(ConsensusError::ExecutionFailed(format!(
+                                    "refusing close rollback across validated ledger {live_validated_seq} (parent_seq={}, closed_seq={closed_seq})",
+                                    req.parent_header.ledger_seq
+                                )));
+                            }
                             // Multi-ledger (or same-seq) fork rollback: rewind Bonneville cleanly
                             // to the validated parent, then apply `closed_seq` on the fast path.
                             let rolled_back = flat
@@ -1123,6 +1137,7 @@ impl LedgerManager {
             parent_snap,
             flat_snap,
             flat: self.flat.as_ref().map(Arc::clone),
+            validated_tip_seq: Arc::clone(&self.validated_tip_seq),
             store_metrics: Arc::clone(&self.store_metrics),
             verified_sigs: Arc::clone(&self.verified_sigs),
             amendment_table: self.amendment_table.clone(),
@@ -1218,13 +1233,17 @@ impl LedgerManager {
             }
         };
 
+        let conflicts_validated = self.validated_seqs.contains(&closed_seq)
+            && self.seq_to_hash.get(&closed_seq) != Some(&closed_hash);
         if !self.validated_seqs.contains(&closed_seq) {
             self.seq_to_hash.insert(closed_seq, closed_hash);
         }
-        self.lcl_hash = closed_hash;
-        self.lcl_seq = closed_seq;
-        // A `SetFee` applied in this ledger takes effect for the next open/closing view.
-        self.fees = new_fees;
+        if !conflicts_validated {
+            self.lcl_hash = closed_hash;
+            self.lcl_seq = closed_seq;
+            // A `SetFee` applied in this ledger takes effect for the next open/closing view.
+            self.fees = new_fees;
+        }
 
         Ok((
             CloseLedgerResult {

@@ -75,16 +75,25 @@ const MAX_SEEN_CACHE: usize = 16_384;
 const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
 /// Maximum queued consensus-priority overlay events before shedding excess traffic.
 const MAX_CONSENSUS_OVERLAY_QUEUE: usize = 2048;
+/// Maximum approximate bytes queued in the consensus-priority overlay queue (16 MiB).
+const MAX_CONSENSUS_OVERLAY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum consecutive consensus overlay events processed before returning to `tokio::select!`.
 const MAX_CONSENSUS_OVERLAY_BURST: usize = 32;
 /// Maximum queued `LedgerData` replies (TxSet chunks & sync nodes) isolated from tx gossip.
 const MAX_LEDGER_DATA_OVERLAY_QUEUE: usize = 4096;
+/// Maximum approximate bytes queued in the `LedgerData` overlay queue (32 MiB).
+const MAX_LEDGER_DATA_OVERLAY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum consecutive `LedgerData` replies processed before re-checking consensus ticks/messages.
 const MAX_LEDGER_DATA_OVERLAY_BURST: usize = 16;
 /// Maximum queued non-consensus bulk overlay events (`Transaction`, `GetLedger`, etc.) before shedding.
 const MAX_BULK_OVERLAY_QUEUE: usize = 4096;
+/// Maximum approximate bytes queued in the bulk overlay queue (32 MiB).
+const MAX_BULK_OVERLAY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum consecutive bulk overlay events processed before re-checking higher-priority lanes.
 const MAX_BULK_OVERLAY_BURST: usize = 16;
+/// Fixed-duration strike window and threshold for disconnecting peers flooding invalid/bad-signature txs.
+const BAD_TX_STRIKE_WINDOW: Duration = Duration::from_secs(60);
+const BAD_TX_DISCONNECT_THRESHOLD: u32 = 32;
 /// Maximum transactions admitted to the open/deferred transaction pool per round.
 pub(crate) const MAX_OPEN_TXS: usize = 1024;
 pub(crate) const SUBSECOND_MAX_OPEN_TXS: usize = 32_768;
@@ -462,8 +471,12 @@ impl ValidatorNode {
             overlay,
             overlay_rx,
             consensus_overlay_queue: VecDeque::new(),
+            consensus_overlay_bytes: 0,
             ledger_data_overlay_queue: VecDeque::new(),
+            ledger_data_overlay_bytes: 0,
             bulk_overlay_queue: VecDeque::new(),
+            bulk_overlay_bytes: 0,
+            peer_bad_tx_strikes: HashMap::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             admin_cmd_rx,
@@ -560,8 +573,12 @@ pub(crate) struct NodeRuntime {
     pub(crate) overlay: OverlayHandle,
     overlay_rx: OverlayEventReceiver,
     consensus_overlay_queue: VecDeque<OverlayEvent>,
+    consensus_overlay_bytes: usize,
     ledger_data_overlay_queue: VecDeque<OverlayEvent>,
+    ledger_data_overlay_bytes: usize,
     bulk_overlay_queue: VecDeque<OverlayEvent>,
+    bulk_overlay_bytes: usize,
+    peer_bad_tx_strikes: HashMap<PeerId, (Instant, u32)>,
     get_ledger_semaphore: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<QueuedCommand>,
     admin_cmd_rx: mpsc::Receiver<QueuedCommand>,
@@ -671,7 +688,106 @@ fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
     }
 }
 
+fn overlay_event_approx_bytes(ev: &OverlayEvent) -> usize {
+    match ev {
+        OverlayEvent::Message { message, .. } => match message {
+            PeerMessage::Transaction(tx) => tx.raw_transaction.len().saturating_add(64),
+            PeerMessage::Transactions(batch) => batch
+                .transactions
+                .iter()
+                .map(|tx| tx.raw_transaction.len().saturating_add(64))
+                .sum::<usize>()
+                .saturating_add(64),
+            PeerMessage::LedgerData(ld) => ld
+                .nodes
+                .iter()
+                .map(|n| {
+                    n.nodedata
+                        .len()
+                        .saturating_add(n.nodeid.as_ref().map_or(0, Vec::len))
+                        .saturating_add(32)
+                })
+                .sum::<usize>()
+                .saturating_add(128),
+            PeerMessage::HaveTransactions(ht) => {
+                ht.hashes.len().saturating_mul(32).saturating_add(64)
+            }
+            PeerMessage::HaveShortTxs(hs) => {
+                hs.short_ids.len().saturating_mul(8).saturating_add(64)
+            }
+            PeerMessage::GetShortTxs(gs) => gs.short_ids.len().saturating_mul(8).saturating_add(64),
+            PeerMessage::GetLedger(gl) => gl.node_ids.len().saturating_mul(33).saturating_add(128),
+            PeerMessage::GetObjectByHash(go) => go
+                .objects
+                .iter()
+                .map(|o| o.data.as_ref().map_or(0, Vec::len).saturating_add(96))
+                .sum::<usize>()
+                .saturating_add(128),
+            PeerMessage::ReplayDeltaResponse(rd) => rd
+                .transactions
+                .iter()
+                .map(|t| t.len().saturating_add(16))
+                .sum::<usize>()
+                .saturating_add(rd.ledger_header.as_ref().map_or(0, Vec::len))
+                .saturating_add(128),
+            PeerMessage::ProofPathResponse(pp) => pp
+                .path
+                .iter()
+                .map(|p| p.len().saturating_add(16))
+                .sum::<usize>()
+                .saturating_add(pp.ledger_header.as_ref().map_or(0, Vec::len))
+                .saturating_add(128),
+            PeerMessage::Manifests(m) => m
+                .list
+                .iter()
+                .map(|e| e.stobject.len().saturating_add(32))
+                .sum::<usize>()
+                .saturating_add(64),
+            PeerMessage::ValidatorListCollection(vl) => vl
+                .blobs
+                .iter()
+                .map(|b| {
+                    b.blob
+                        .len()
+                        .saturating_add(b.signature.len())
+                        .saturating_add(64)
+                })
+                .sum::<usize>()
+                .saturating_add(vl.manifest.len())
+                .saturating_add(128),
+            _ => 256,
+        },
+        _ => 128,
+    }
+}
+
 impl NodeRuntime {
+    async fn record_peer_bad_tx(&mut self, peer_id: PeerId, bad_count: u32) {
+        if bad_count == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if self.peer_bad_tx_strikes.len() > 1024 {
+            self.peer_bad_tx_strikes
+                .retain(|_, (ts, _)| now.duration_since(*ts) < BAD_TX_STRIKE_WINDOW);
+        }
+        let entry = self.peer_bad_tx_strikes.entry(peer_id).or_insert((now, 0));
+        if now.duration_since(entry.0) >= BAD_TX_STRIKE_WINDOW {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(bad_count);
+        let total = entry.1;
+        if total >= BAD_TX_DISCONNECT_THRESHOLD {
+            self.peer_bad_tx_strikes.remove(&peer_id);
+            tracing::warn!(
+                %peer_id,
+                bad_tx_strikes = total,
+                "disconnecting peer after repeated invalid/bad-signature transactions"
+            );
+            let _ = self.overlay.disconnect(peer_id).await;
+        }
+    }
+
     fn classify_overlay_event(&mut self, ev: OverlayEvent) {
         if let OverlayEvent::Message {
             message: PeerMessage::Transaction(ref tx_msg),
@@ -682,8 +798,14 @@ impl NodeRuntime {
                 return;
             }
         }
+        let ev_bytes = overlay_event_approx_bytes(&ev);
         if is_consensus_priority_event(&ev) {
-            if self.consensus_overlay_queue.len() < MAX_CONSENSUS_OVERLAY_QUEUE {
+            if self.consensus_overlay_queue.len() < MAX_CONSENSUS_OVERLAY_QUEUE
+                && self.consensus_overlay_bytes.saturating_add(ev_bytes)
+                    <= MAX_CONSENSUS_OVERLAY_BYTES
+            {
+                self.consensus_overlay_bytes =
+                    self.consensus_overlay_bytes.saturating_add(ev_bytes);
                 self.consensus_overlay_queue.push_back(ev);
             } else {
                 self.rpc_metrics
@@ -697,14 +819,22 @@ impl NodeRuntime {
                 ..
             }
         ) {
-            if self.ledger_data_overlay_queue.len() < MAX_LEDGER_DATA_OVERLAY_QUEUE {
+            if self.ledger_data_overlay_queue.len() < MAX_LEDGER_DATA_OVERLAY_QUEUE
+                && self.ledger_data_overlay_bytes.saturating_add(ev_bytes)
+                    <= MAX_LEDGER_DATA_OVERLAY_BYTES
+            {
+                self.ledger_data_overlay_bytes =
+                    self.ledger_data_overlay_bytes.saturating_add(ev_bytes);
                 self.ledger_data_overlay_queue.push_back(ev);
             } else {
                 self.rpc_metrics
                     .overlay_bulk_dropped_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-        } else if self.bulk_overlay_queue.len() < MAX_BULK_OVERLAY_QUEUE {
+        } else if self.bulk_overlay_queue.len() < MAX_BULK_OVERLAY_QUEUE
+            && self.bulk_overlay_bytes.saturating_add(ev_bytes) <= MAX_BULK_OVERLAY_BYTES
+        {
+            self.bulk_overlay_bytes = self.bulk_overlay_bytes.saturating_add(ev_bytes);
             self.bulk_overlay_queue.push_back(ev);
         } else {
             self.rpc_metrics
@@ -871,6 +1001,9 @@ impl NodeRuntime {
             self.drain_ready_overlay_events();
             if consensus_burst < MAX_CONSENSUS_OVERLAY_BURST {
                 if let Some(ev) = self.consensus_overlay_queue.pop_front() {
+                    self.consensus_overlay_bytes = self
+                        .consensus_overlay_bytes
+                        .saturating_sub(overlay_event_approx_bytes(&ev));
                     consensus_burst += 1;
                     ledger_data_burst = 0;
                     bulk_burst = 0;
@@ -882,6 +1015,9 @@ impl NodeRuntime {
             }
             if ledger_data_burst < MAX_LEDGER_DATA_OVERLAY_BURST {
                 if let Some(ev) = self.ledger_data_overlay_queue.pop_front() {
+                    self.ledger_data_overlay_bytes = self
+                        .ledger_data_overlay_bytes
+                        .saturating_sub(overlay_event_approx_bytes(&ev));
                     ledger_data_burst += 1;
                     bulk_burst = 0;
                     let started = Instant::now();
@@ -892,6 +1028,9 @@ impl NodeRuntime {
             }
             if bulk_burst < MAX_BULK_OVERLAY_BURST {
                 if let Some(ev) = self.bulk_overlay_queue.pop_front() {
+                    self.bulk_overlay_bytes = self
+                        .bulk_overlay_bytes
+                        .saturating_sub(overlay_event_approx_bytes(&ev));
                     bulk_burst += 1;
                     let started = Instant::now();
                     self.handle_overlay_event(ev).await;
@@ -1556,11 +1695,20 @@ impl NodeRuntime {
                 let take = batch.transactions.len().min(slice_cap);
                 let slice: Vec<_> = batch.transactions.drain(..take).collect();
                 if !batch.transactions.is_empty() {
-                    self.bulk_overlay_queue.push_front(OverlayEvent::Message {
+                    let rem_ev = OverlayEvent::Message {
                         peer_id,
                         public_key,
                         message: PeerMessage::Transactions(batch),
-                    });
+                    };
+                    let rem_bytes = overlay_event_approx_bytes(&rem_ev);
+                    if self.bulk_overlay_bytes.saturating_add(rem_bytes) <= MAX_BULK_OVERLAY_BYTES {
+                        self.bulk_overlay_bytes = self.bulk_overlay_bytes.saturating_add(rem_bytes);
+                        self.bulk_overlay_queue.push_front(rem_ev);
+                    } else {
+                        self.rpc_metrics
+                            .overlay_bulk_dropped_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let mut batch_seen = HashSet::with_capacity(slice.len());
                 let unseen: Vec<(Hash256, TMTransaction)> = slice
@@ -1579,6 +1727,7 @@ impl NodeRuntime {
                 if unseen.len() >= 4 {
                     use rayon::prelude::*;
                     let rules = self.open_view.rules().clone();
+                    let unseen_count = unseen.len();
                     let decoded: Vec<_> = unseen
                         .into_par_iter()
                         .filter_map(|(tx_id, tx_msg)| {
@@ -1598,6 +1747,14 @@ impl NodeRuntime {
                             Some((tx_id, tx_msg, tx_obj, ApplyFlags::PREVERIFIED_SIG))
                         })
                         .collect();
+                    let bad_count = unseen_count.saturating_sub(decoded.len());
+                    if bad_count > 0 {
+                        self.record_peer_bad_tx(
+                            peer_id,
+                            u32::try_from(bad_count).unwrap_or(u32::MAX),
+                        )
+                        .await;
+                    }
                     for (tx_id, tx_msg, tx_obj, flags) in decoded {
                         self.handle_inbound_transaction_decoded(
                             Some(peer_id),
@@ -2105,9 +2262,15 @@ impl NodeRuntime {
             return;
         }
         let Ok(tx_obj) = tx_msg.decode_stobject() else {
+            if let Some(pid) = from_peer {
+                self.record_peer_bad_tx(pid, 1).await;
+            }
             return;
         };
         if is_pseudo_tx(&tx_obj) {
+            if let Some(pid) = from_peer {
+                self.record_peer_bad_tx(pid, 1).await;
+            }
             return;
         }
         self.handle_inbound_transaction_decoded(from_peer, tx_id, tx_msg, tx_obj, ApplyFlags::NONE)
@@ -2145,6 +2308,17 @@ impl NodeRuntime {
                     self.held_txs
                         .entry(tx_id)
                         .or_insert_with(|| (tx_msg.raw_transaction, 6));
+                }
+                return;
+            }
+            Ok(r)
+                if matches!(
+                    r.ter,
+                    TER::TemInvalid | TER::TemBadSignature | TER::TemBadSigner | TER::TemMalformed
+                ) =>
+            {
+                if let Some(pid) = from_peer {
+                    self.record_peer_bad_tx(pid, 1).await;
                 }
                 return;
             }
@@ -4057,8 +4231,12 @@ mod tests {
             overlay,
             overlay_rx,
             consensus_overlay_queue: VecDeque::new(),
+            consensus_overlay_bytes: 0,
             ledger_data_overlay_queue: VecDeque::new(),
+            ledger_data_overlay_bytes: 0,
             bulk_overlay_queue: VecDeque::new(),
+            bulk_overlay_bytes: 0,
+            peer_bad_tx_strikes: HashMap::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             admin_cmd_rx,

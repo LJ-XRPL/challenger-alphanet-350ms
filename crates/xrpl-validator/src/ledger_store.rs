@@ -721,6 +721,10 @@ pub struct LedgerManager {
     lcl_seq: u32,
     validated_hash: Hash256,
     validated_seq: u32,
+    /// Atomic mirror of the highest validated ledger sequence, shared with off-loop
+    /// `CloseLedgerJob` workers so a slow close can never roll back across a newly
+    /// validated ledger under the Bonneville flat-state lock.
+    validated_tip_seq: Arc<AtomicU32>,
     durable_validated_hash: Hash256,
     durable_validated_seq: u32,
     amendment_table: AmendmentTable,
@@ -833,6 +837,7 @@ impl LedgerManager {
                     lcl_seq: 0,
                     validated_hash: Hash256::ZERO,
                     validated_seq: 0,
+                    validated_tip_seq: Arc::new(AtomicU32::new(0)),
                     durable_validated_hash: Hash256::ZERO,
                     durable_validated_seq: 0,
                     amendment_table,
@@ -975,6 +980,7 @@ impl LedgerManager {
             lcl_seq: 1,
             validated_hash: lcl_hash,
             validated_seq: 1,
+            validated_tip_seq: Arc::new(AtomicU32::new(1)),
             durable_validated_hash: lcl_hash,
             durable_validated_seq: 1,
             amendment_table,
@@ -1331,6 +1337,7 @@ impl LedgerManager {
             lcl_seq: max_seq,
             validated_hash: max_hash,
             validated_seq: max_seq,
+            validated_tip_seq: Arc::new(AtomicU32::new(max_seq)),
             durable_validated_hash: max_hash,
             durable_validated_seq: max_seq,
             amendment_table: amendment_table.clone(),
@@ -2346,6 +2353,12 @@ impl LedgerManager {
                 "cannot replace validated ledger {ledger_seq} with {ledger_hash}"
             )));
         }
+        // Publish the validated sequence floor BEFORE touching Bonneville so any concurrent
+        // off-loop `CloseLedgerJob` sees the new validated tip under the flat-state lock.
+        if ledger_seq > self.validated_seq {
+            self.validated_tip_seq
+                .fetch_max(ledger_seq, Ordering::AcqRel);
+        }
         // If this validated ledger was staged as a same-seq Bonneville fork candidate,
         // install it into Bonneville BEFORE writing `validated.dat` on disk.
         self.install_staged_fork(ledger_hash, ledger_seq);
@@ -2371,6 +2384,7 @@ impl LedgerManager {
                     self.deferred_validated_tip = None;
                 }
                 self.validated_seq = ledger_seq;
+                self.validated_tip_seq.store(ledger_seq, Ordering::Release);
                 self.validated_hash = ledger_hash;
             }
         }
@@ -3134,6 +3148,7 @@ impl LedgerManager {
         self.validated_ranges.clear();
         self.validated_hashes.clear();
         self.validated_seq = 0;
+        self.validated_tip_seq.store(0, Ordering::Release);
         self.validated_hash = Hash256::ZERO;
     }
 
