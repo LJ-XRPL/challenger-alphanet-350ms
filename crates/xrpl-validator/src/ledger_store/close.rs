@@ -183,9 +183,9 @@ impl CloseLedgerJob {
             const PARALLEL_PREVERIFY_THRESHOLD: usize = 8;
             const PARALLEL_BLOCK_STM_THRESHOLD: usize = 12;
             const PARALLEL_ENCODE_THRESHOLD: usize = 16;
-            const BLOCK_STM_WINDOW_SIZE: usize = 256;
-            const BLOCK_STM_MIN_WAVE_SIZE: usize = 8;
-            const BLOCK_STM_MAX_WAVES: usize = 12;
+            const BLOCK_STM_WINDOW_SIZE: usize = 1_024;
+            const BLOCK_STM_MIN_WAVE_SIZE: usize = 4;
+            const BLOCK_STM_MAX_WAVES: usize = 24;
 
             update_skip_list(&mut view, &req.parent_header)
                 .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -303,16 +303,15 @@ impl CloseLedgerJob {
                 if let Some(d) = tx_obj.get_account(&sf::DESTINATION) {
                     push(d);
                 }
-                for field in [
-                    &sf::TAKER_PAYS,
-                    &sf::TAKER_GETS,
-                    &sf::LIMIT_AMOUNT,
-                    &sf::AMOUNT,
-                ] {
-                    if let Some(xrpl_codec::STAmount::Iou { issuer, .. }) = tx_obj.get_amount(field)
-                    {
-                        push(issuer);
-                    }
+                // Keep IOU Payment issuer as a conservative pre-scheduler hint, but treat
+                // OfferCreate (`TAKER_PAYS`/`TAKER_GETS`) and TrustSet (`LIMIT_AMOUNT`)
+                // issuers as read-only so non-crossing DEX offers & trustlines execute in
+                // parallel within the same wave (exact `read_keys`/`succ_ranges` validation
+                // still guarantees deterministic conflict detection).
+                if let Some(xrpl_codec::STAmount::Iou { issuer, .. }) =
+                    tx_obj.get_amount(&sf::AMOUNT)
+                {
+                    push(issuer);
                 }
                 (out, len)
             }

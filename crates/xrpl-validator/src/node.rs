@@ -3076,41 +3076,43 @@ impl NodeRuntime {
             let total_cands = pending.len() + held.len();
             let mut candidates: Vec<CandidateTx> = if total_cands >= 16 {
                 use rayon::prelude::*;
-                let mut out: Vec<CandidateTx> = pending
-                    .into_par_iter()
-                    .filter_map(|(tx_id, (raw_tx, acct, seq_proxy))| {
-                        let tx_obj = deserialize(&raw_tx).ok()?;
-                        let sort_key = (acct.0, seq_proxy, false, tx_id);
-                        Some(CandidateTx {
-                            sort_key,
-                            tx_id,
-                            raw_tx,
-                            acct,
-                            seq_proxy,
-                            tx_obj,
-                            held_ttl: None,
+                sig_verify_pool().install(|| {
+                    let mut out: Vec<CandidateTx> = pending
+                        .into_par_iter()
+                        .filter_map(|(tx_id, (raw_tx, acct, seq_proxy))| {
+                            let tx_obj = deserialize(&raw_tx).ok()?;
+                            let sort_key = (acct.0, seq_proxy, false, tx_id);
+                            Some(CandidateTx {
+                                sort_key,
+                                tx_id,
+                                raw_tx,
+                                acct,
+                                seq_proxy,
+                                tx_obj,
+                                held_ttl: None,
+                            })
                         })
-                    })
-                    .collect();
-                let held_cands: Vec<CandidateTx> = held
-                    .into_par_iter()
-                    .filter_map(|(tx_id, (raw_tx, ttl))| {
-                        let tx_obj = deserialize(&raw_tx).ok()?;
-                        let (acct, seq_proxy) = tx_account_seq(&tx_obj);
-                        let sort_key = (acct.0, seq_proxy, true, tx_id);
-                        Some(CandidateTx {
-                            sort_key,
-                            tx_id,
-                            raw_tx,
-                            acct,
-                            seq_proxy,
-                            tx_obj,
-                            held_ttl: Some(ttl),
+                        .collect();
+                    let held_cands: Vec<CandidateTx> = held
+                        .into_par_iter()
+                        .filter_map(|(tx_id, (raw_tx, ttl))| {
+                            let tx_obj = deserialize(&raw_tx).ok()?;
+                            let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+                            let sort_key = (acct.0, seq_proxy, true, tx_id);
+                            Some(CandidateTx {
+                                sort_key,
+                                tx_id,
+                                raw_tx,
+                                acct,
+                                seq_proxy,
+                                tx_obj,
+                                held_ttl: Some(ttl),
+                            })
                         })
-                    })
-                    .collect();
-                out.extend(held_cands);
-                out
+                        .collect();
+                    out.extend(held_cands);
+                    out
+                })
             } else {
                 let mut out = Vec::with_capacity(total_cands);
                 for (tx_id, (raw_tx, acct, seq_proxy)) in pending {
