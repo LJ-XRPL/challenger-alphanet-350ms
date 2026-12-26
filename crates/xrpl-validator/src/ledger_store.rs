@@ -644,7 +644,7 @@ fn commit_flat_locked(
     state: &SHAMap,
     metrics: &StorageMetrics,
     allow_replace_latest: bool,
-    validated_seq: u32,
+    _validated_seq: u32,
 ) -> Result<(bool, Option<PendingFlatFork>), ValidatorError> {
     let mut flat = flat_lock
         .lock()
@@ -664,26 +664,24 @@ fn commit_flat_locked(
                     .then(|| flat.root_at(parent_seq).map(|root| (parent_seq, root)))
                     .flatten()
             });
-        if seq > validated_seq {
-            if let Some((base_seq, base_root)) = rollback_base {
-                let changes = diff_flat_seq_to_shamap(&flat, base_seq, state)?;
-                let staged = PendingFlatFork {
-                    header: header.clone(),
-                    base_seq,
-                    base_root,
-                    rollback_to_seq: Some(base_seq),
-                    changes,
-                };
-                tracing::debug!(
-                    seq,
-                    current_seq,
-                    base_seq,
-                    hash = %header.hash256(),
-                    diff_entries = staged.changes.len(),
-                    "staged rollback Bonneville fork candidate without evicting active tip"
-                );
-                return Ok((false, Some(staged)));
-            }
+        if let Some((base_seq, base_root)) = rollback_base {
+            let changes = diff_flat_seq_to_shamap(&flat, base_seq, state)?;
+            let staged = PendingFlatFork {
+                header: header.clone(),
+                base_seq,
+                base_root,
+                rollback_to_seq: Some(base_seq),
+                changes,
+            };
+            tracing::debug!(
+                seq,
+                current_seq,
+                base_seq,
+                hash = %header.hash256(),
+                diff_entries = staged.changes.len(),
+                "staged rollback Bonneville fork candidate without evicting active tip"
+            );
+            return Ok((false, Some(staged)));
         }
         return Ok((false, None));
     }
@@ -2895,37 +2893,23 @@ impl LedgerManager {
         let staged_fork = staged_fork
             .filter(|fork| !self.fork_conflicts_with_validated(seq, &hash, fork.rollback_to_seq));
 
+        let staged_fork = staged_fork
+            .filter(|fork| !self.fork_conflicts_with_validated(seq, &hash, fork.rollback_to_seq));
+
         if let Some(fork) = staged_fork {
-            let validated_seq = self.validated_seqs.iter().next_back().copied().unwrap_or(0);
-            let live_base = self
-                .flat
-                .as_ref()
-                .and_then(|l| l.lock().ok())
-                .map(|g| (g.latest_seq(), g.root_hash()));
-            self.staged_flat_forks.retain(|_, f| {
-                let base_ok = live_base
-                    .is_none_or(|(bseq, broot)| f.base_seq == bseq && f.base_root == broot);
-                let val_ok =
-                    f.base_seq == f.header.ledger_seq || f.header.ledger_seq > validated_seq;
-                base_ok && val_ok
-            });
-            let fork_still_eligible = (fork.base_seq == fork.header.ledger_seq
-                || fork.header.ledger_seq > validated_seq)
-                && live_base
-                    .is_none_or(|(bseq, broot)| fork.base_seq == bseq && fork.base_root == broot);
-            if fork_still_eligible {
-                if self.staged_flat_forks.len() >= 32 {
-                    if let Some(oldest_k) = self
-                        .staged_flat_forks
-                        .iter()
-                        .min_by_key(|(_, f)| f.header.ledger_seq)
-                        .map(|(k, _)| *k)
-                    {
-                        self.staged_flat_forks.remove(&oldest_k);
-                    }
+            self.staged_flat_forks
+                .retain(|_, f| f.header.ledger_seq >= self.lcl_seq.saturating_sub(16));
+            if self.staged_flat_forks.len() >= 32 {
+                if let Some(oldest_k) = self
+                    .staged_flat_forks
+                    .iter()
+                    .min_by_key(|(_, f)| f.header.ledger_seq)
+                    .map(|(k, _)| *k)
+                {
+                    self.staged_flat_forks.remove(&oldest_k);
                 }
-                self.staged_flat_forks.insert(hash, fork);
             }
+            self.staged_flat_forks.insert(hash, fork);
             if seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW) {
                 self.cache_flat_tx(hash, header, tx_map);
             }

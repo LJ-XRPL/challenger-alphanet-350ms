@@ -833,7 +833,6 @@ struct PeerControlLimiter {
     replay_delta_response_window: Option<(Instant, u32, usize)>,
     transaction_window: Option<(Instant, u32, usize)>,
     transactions_window: Option<(Instant, u32, usize)>,
-    zstd_decompressed_window: Option<(Instant, u32, usize)>,
     tx_admit_window: Option<(Instant, u32)>,
     max_tx_admit_per_sec: u32,
     consensus_dedup: ConsensusDedupCache,
@@ -1035,23 +1034,6 @@ impl PeerControlLimiter {
         Self::check_frames_and_bytes(
             &mut self.transactions_window,
             bytes,
-            max_frames,
-            max_bytes,
-            Duration::from_secs(1),
-        )
-    }
-
-    fn allow_zstd_decompressed_bytes(&mut self, decompressed_bytes: usize) -> bool {
-        let high_tps = self.effective_max_tx_admit() > DEFAULT_MAX_TX_ADMIT_PER_SEC;
-        let max_frames = if high_tps { 512 } else { 128 };
-        let max_bytes = if high_tps {
-            32 * 1024 * 1024
-        } else {
-            16 * 1024 * 1024
-        };
-        Self::check_frames_and_bytes(
-            &mut self.zstd_decompressed_window,
-            decompressed_bytes,
             max_frames,
             max_bytes,
             Duration::from_secs(1),
