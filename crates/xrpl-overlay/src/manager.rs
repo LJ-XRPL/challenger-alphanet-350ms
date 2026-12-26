@@ -28,8 +28,10 @@ use crate::peer::{
     create_and_spawn_peer, is_priority_outbound, record_tx_for_txrr2, record_txs_for_txrr2,
     GossipStats, GossipStatsSnapshot, OverlayEventReceiver, OverlayEventSender, PeerDirection,
     PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable, RecentTxCache, SeenPeers,
-    SharedConsensusDedup, TxDedupFilter, DEFAULT_TX_BATCH_LINGER, DEFAULT_TX_DEDUP_CAPACITY,
-    TXRR2_RECENT_TX_CACHE_CAP,
+    SharedConsensusDedup, TxDedupFilter, DEFAULT_MAX_TX_ADMIT_PER_SEC, DEFAULT_TX_BATCH_LINGER,
+    DEFAULT_TX_DEDUP_CAPACITY, HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP,
+    HIGH_TPS_TXRR2_RECENT_TX_CACHE_MAX_BYTES, TXRR2_RECENT_TX_CACHE_CAP,
+    TXRR2_RECENT_TX_MAX_ENTRY_BYTES,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -265,6 +267,15 @@ impl OverlayManager {
         let max_pending_inbound = config.max_peers.clamp(8, 64);
         let tx_dedup = (config.tx_dedup_capacity > 0)
             .then(|| Arc::new(TxDedupFilter::new(config.tx_dedup_capacity)));
+        let recent_tx_cache = if config.max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC {
+            Arc::new(RecentTxCache::with_limits(
+                HIGH_TPS_TXRR2_RECENT_TX_CACHE_CAP,
+                HIGH_TPS_TXRR2_RECENT_TX_CACHE_MAX_BYTES,
+                TXRR2_RECENT_TX_MAX_ENTRY_BYTES,
+            ))
+        } else {
+            Arc::new(RecentTxCache::new(TXRR2_RECENT_TX_CACHE_CAP))
+        };
         let inner = Arc::new(OverlayInner {
             config,
             local_addr,
@@ -278,7 +289,7 @@ impl OverlayManager {
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
             tx_dedup,
-            recent_tx_cache: Arc::new(RecentTxCache::new(TXRR2_RECENT_TX_CACHE_CAP)),
+            recent_tx_cache,
             trusted_signers: Arc::new(std::sync::RwLock::new(None)),
             consensus_dedup: Arc::new(SharedConsensusDedup::default_cap()),
         });
@@ -644,7 +655,9 @@ impl OverlayHandle {
                     }
                 }
                 for (_, _, handle) in &txrr2_peers[eager_split..] {
-                    let _ = handle.enqueue_short_tx(tx_hash);
+                    if !handle.enqueue_short_tx(tx_hash) && handle.try_send_tx(tx.clone()).is_ok() {
+                        sent += 1;
+                    }
                 }
             }
         }
@@ -760,7 +773,11 @@ impl OverlayHandle {
                         }
                     }
                     for (_, _, handle) in &txrr2_peers[eager_split..] {
-                        let _ = handle.enqueue_short_tx(tx_hash);
+                        if !handle.enqueue_short_tx(tx_hash)
+                            && handle.try_send_tx(tx.clone()).is_ok()
+                        {
+                            total_sent += 1;
+                        }
                     }
                 }
             }
