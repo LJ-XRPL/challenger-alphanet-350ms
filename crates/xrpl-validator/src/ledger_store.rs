@@ -838,18 +838,37 @@ const MAX_VERIFIED_SIG_CACHE: usize = 16_384;
 /// Bounded FIFO cache of `(tx_id, rules_fingerprint)` pairs whose stateless cryptographic
 /// signatures were already verified during P2P/RPC ingest, avoiding redundant verification
 /// at consensus ledger close.
-#[derive(Default)]
 pub(crate) struct VerifiedSigCache {
     set: HashSet<(Hash256, u64)>,
     order: VecDeque<(Hash256, u64)>,
+    max_entries: usize,
+}
+
+impl Default for VerifiedSigCache {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            max_entries: MAX_VERIFIED_SIG_CACHE,
+        }
+    }
 }
 
 impl VerifiedSigCache {
+    pub(crate) fn set_max_entries(&mut self, cap: usize) {
+        self.max_entries = cap.max(1);
+        while self.order.len() > self.max_entries {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, tx_id: Hash256, rules_fp: u64) {
         let key = (tx_id, rules_fp);
         if self.set.insert(key) {
             self.order.push_back(key);
-            while self.order.len() > MAX_VERIFIED_SIG_CACHE {
+            while self.order.len() > self.max_entries {
                 if let Some(old) = self.order.pop_front() {
                     self.set.remove(&old);
                 }
@@ -2862,6 +2881,14 @@ impl LedgerManager {
             }
         }
         Ok(())
+    }
+
+    /// Sets the maximum entries retained in `VerifiedSigCache` (default `16_384` for Mainnet;
+    /// callers in sub-second high-TPS mode can raise this to `131_072`).
+    pub(crate) fn set_verified_sig_cache_cap(&self, cap: usize) {
+        if let Ok(mut cache) = self.verified_sigs.lock() {
+            cache.set_max_entries(cap);
+        }
     }
 
     /// Marks a locally closed ledger as persisted by `ledger-writer`, releasing its

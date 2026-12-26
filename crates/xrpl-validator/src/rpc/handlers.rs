@@ -138,50 +138,54 @@ pub(crate) fn decode_and_preverify_submit_batch(
     } else {
         ApplyFlags::NONE
     };
-    Ok(blobs
-        .par_iter()
-        .map(|val| {
-            let tx_blob_hex = val.as_str().ok_or_else(|| {
-                RpcError::invalid_params("Each entry in 'tx_blobs' must be a hex string.")
-            })?;
-            if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
-                return Err(RpcError::invalid_params("Invalid tx_blob hex."));
-            }
-            if tx_blob_hex.len() > MAX_SUBMIT_TX_BYTES * 2 {
-                return Err(RpcError::invalid_transaction(
-                    "Transaction blob exceeds maximum size.",
-                ));
-            }
-            let raw_tx = hex::decode(tx_blob_hex)
-                .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
-            let tx_obj = deserialize(&raw_tx)
-                .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction: {e}")))?;
-            let tx_id = transaction_id(&tx_obj).map_err(|e| {
-                RpcError::invalid_transaction(format!("Invalid transaction ID: {e}"))
-            })?;
-            let preverified_rules = if let Some(r) = rules.as_ref() {
-                let sig_ter = xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r);
-                if sig_ter != TER::TesSuccess {
-                    return Err(RpcError::invalid_transaction(format!(
-                        "Signature verification failed: {}",
-                        sig_ter.token()
-                    )));
+    Ok(crate::node::sig_verify_pool().install(|| {
+        blobs
+            .par_iter()
+            .map(|val| {
+                let tx_blob_hex = val.as_str().ok_or_else(|| {
+                    RpcError::invalid_params("Each entry in 'tx_blobs' must be a hex string.")
+                })?;
+                if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
+                    return Err(RpcError::invalid_params("Invalid tx_blob hex."));
                 }
-                Some(r.clone())
-            } else {
-                None
-            };
-            Ok(PreverifiedSubmit {
-                tx_blob_upper: String::new(),
-                raw_tx,
-                tx_obj,
-                tx_id,
-                tx_json: Value::Null,
-                fail_hard,
-                preverified_rules,
+                if tx_blob_hex.len() > MAX_SUBMIT_TX_BYTES * 2 {
+                    return Err(RpcError::invalid_transaction(
+                        "Transaction blob exceeds maximum size.",
+                    ));
+                }
+                let raw_tx = hex::decode(tx_blob_hex)
+                    .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
+                let tx_obj = deserialize(&raw_tx).map_err(|e| {
+                    RpcError::invalid_transaction(format!("Invalid transaction: {e}"))
+                })?;
+                let tx_id = transaction_id(&tx_obj).map_err(|e| {
+                    RpcError::invalid_transaction(format!("Invalid transaction ID: {e}"))
+                })?;
+                let preverified_rules = if let Some(r) = rules.as_ref() {
+                    let sig_ter =
+                        xrpl_tx_engine::check_preflight_signatures(&tx_obj, apply_flags, r);
+                    if sig_ter != TER::TesSuccess {
+                        return Err(RpcError::invalid_transaction(format!(
+                            "Signature verification failed: {}",
+                            sig_ter.token()
+                        )));
+                    }
+                    Some(r.clone())
+                } else {
+                    None
+                };
+                Ok(PreverifiedSubmit {
+                    tx_blob_upper: String::new(),
+                    raw_tx,
+                    tx_obj,
+                    tx_id,
+                    tx_json: Value::Null,
+                    fail_hard,
+                    preverified_rules,
+                })
             })
-        })
-        .collect())
+            .collect()
+    }))
 }
 
 impl NodeRuntime {

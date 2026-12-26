@@ -1132,6 +1132,10 @@ const TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC: f64 = (1024 * 1024) as f64;
 const TXRR2_HAVE_SHORT_IDS_BURST: f64 = 1_024.0;
 /// Per-peer inbound `TMHaveShortTxs` short-ID pull sustained rate (`1024` IDs/sec).
 const TXRR2_HAVE_SHORT_IDS_RATE_PER_SEC: f64 = 1_024.0;
+/// High-TPS sub-second `txrr2=1` pull response burst/rate (`16 MiB`, `16 MiB/s`).
+const HIGH_TPS_TXRR2_PULL_BUCKET_BYTES: f64 = (16 * 1024 * 1024) as f64;
+/// High-TPS sub-second `txrr2=1` inbound short-ID pull burst/rate (`16_384` IDs/sec).
+const HIGH_TPS_TXRR2_HAVE_SHORT_IDS: f64 = 16_384.0;
 /// Maximum in-flight pull short IDs tracked per peer to dedup concurrent announcements.
 const TXRR2_INFLIGHT_PULL_CAP: usize = 1_024;
 /// Expiration window for in-flight pull short IDs.
@@ -1472,19 +1476,41 @@ struct Txrr2ReaderState {
 }
 
 impl Txrr2ReaderState {
+    #[cfg(test)]
     fn new(shared: Arc<Txrr2PeerState>) -> Self {
-        Self {
-            shared,
-            pull_bucket: Txrr2PullBucket::new(
+        Self::new_with_high_tps(shared, false)
+    }
+
+    fn new_with_high_tps(shared: Arc<Txrr2PeerState>, high_tps: bool) -> Self {
+        let (pull_burst, pull_rate) = if high_tps {
+            (
+                HIGH_TPS_TXRR2_PULL_BUCKET_BYTES,
+                HIGH_TPS_TXRR2_PULL_BUCKET_BYTES,
+            )
+        } else {
+            (
                 TXRR2_PULL_BUCKET_BURST_BYTES,
                 TXRR2_PULL_BUCKET_RATE_BYTES_PER_SEC,
-            ),
-            have_short_ids_bucket: Txrr2PullBucket::new(
+            )
+        };
+        let (have_burst, have_rate) = if high_tps {
+            (HIGH_TPS_TXRR2_HAVE_SHORT_IDS, HIGH_TPS_TXRR2_HAVE_SHORT_IDS)
+        } else {
+            (
                 TXRR2_HAVE_SHORT_IDS_BURST,
                 TXRR2_HAVE_SHORT_IDS_RATE_PER_SEC,
-            ),
+            )
+        };
+        Self {
+            shared,
+            pull_bucket: Txrr2PullBucket::new(pull_burst, pull_rate),
+            have_short_ids_bucket: Txrr2PullBucket::new(have_burst, have_rate),
             inflight_pulls: Txrr2InflightPulls::new(
-                TXRR2_INFLIGHT_PULL_CAP,
+                if high_tps {
+                    TXRR2_INFLIGHT_PULL_CAP * 4
+                } else {
+                    TXRR2_INFLIGHT_PULL_CAP
+                },
                 TXRR2_INFLIGHT_PULL_TTL,
             ),
         }
@@ -2277,7 +2303,9 @@ async fn run_peer_session<S>(
     let _txrr2_peer_guard = txrr2_state
         .as_ref()
         .map(|_| Txrr2PeerCounterGuard::new(Arc::clone(&gossip_stats)));
-    let mut txrr2_reader = txrr2_state.map(Txrr2ReaderState::new);
+    let high_tps_txrr2 = max_tx_admit_per_sec > DEFAULT_MAX_TX_ADMIT_PER_SEC;
+    let mut txrr2_reader =
+        txrr2_state.map(|s| Txrr2ReaderState::new_with_high_tps(s, high_tps_txrr2));
 
     // Emit PeerConnected from inside the peer session task (before processing any
     // leftover or socket frames) so `OverlayHandle::connect()` and inbound handshakes
