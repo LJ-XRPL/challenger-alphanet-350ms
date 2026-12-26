@@ -71,6 +71,26 @@ const STANDALONE_TX_BATCH_MS: u64 = 250;
 const STANDALONE_IDLE_CLOSE_MS: u64 = 2_000;
 const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
 const MAX_SEEN_CACHE: usize = 16_384;
+/// Expanded `seen_txs` dedup capacity for sub-second high-TPS mode (`131_072` ≈ 13 s at 10k TPS).
+const SUBSECOND_MAX_SEEN_CACHE: usize = 131_072;
+
+/// Dedicated Rayon thread pool for P2P and RPC signature pre-verification, isolated from
+/// the global Rayon pool used by Block-STM ledger closes so inbound signature bursts never
+/// delay 350 ms consensus closes.
+pub(crate) fn sig_verify_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = (cores / 2).clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("sig-verify-{i}"))
+            .build()
+            .expect("failed to build dedicated sig-verify Rayon pool")
+    })
+}
 /// Refresh interval for the lock-free `watch` telemetry cache served to `/api/telemetry` & `/metrics`.
 const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
 /// Maximum queued consensus-priority overlay events before shedding excess traffic.
@@ -414,6 +434,12 @@ impl ValidatorNode {
         let (close_tx, close_rx) = mpsc::channel::<CompletedLedgerClose>(4);
 
         let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
+        let seen_txs_cap = if cfg.effective_consensus_parms().ledger_min_close_ms < 1_000 {
+            ledger_mgr.set_verified_sig_cache_cap(SUBSECOND_MAX_SEEN_CACHE);
+            SUBSECOND_MAX_SEEN_CACHE
+        } else {
+            MAX_SEEN_CACHE
+        };
         let state = NodeRuntime {
             tx_queue,
             cfg,
@@ -494,7 +520,7 @@ impl ValidatorNode {
             deferred_txs: BTreeMap::new(),
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
-            seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            seen_txs: RotatingSet::new(seen_txs_cap),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
@@ -1728,25 +1754,27 @@ impl NodeRuntime {
                     use rayon::prelude::*;
                     let rules = self.open_view.rules().clone();
                     let unseen_count = unseen.len();
-                    let decoded: Vec<_> = unseen
-                        .into_par_iter()
-                        .filter_map(|(tx_id, tx_msg)| {
-                            let tx_obj = tx_msg.decode_stobject().ok()?;
-                            if is_pseudo_tx(&tx_obj) {
-                                return None;
-                            }
-                            if !xrpl_tx_engine::check_preflight_signatures(
-                                &tx_obj,
-                                ApplyFlags::NONE,
-                                &rules,
-                            )
-                            .is_tes_success()
-                            {
-                                return None;
-                            }
-                            Some((tx_id, tx_msg, tx_obj, ApplyFlags::PREVERIFIED_SIG))
-                        })
-                        .collect();
+                    let decoded: Vec<_> = sig_verify_pool().install(|| {
+                        unseen
+                            .into_par_iter()
+                            .filter_map(|(tx_id, tx_msg)| {
+                                let tx_obj = tx_msg.decode_stobject().ok()?;
+                                if is_pseudo_tx(&tx_obj) {
+                                    return None;
+                                }
+                                if !xrpl_tx_engine::check_preflight_signatures(
+                                    &tx_obj,
+                                    ApplyFlags::NONE,
+                                    &rules,
+                                )
+                                .is_tes_success()
+                                {
+                                    return None;
+                                }
+                                Some((tx_id, tx_msg, tx_obj, ApplyFlags::PREVERIFIED_SIG))
+                            })
+                            .collect()
+                    });
                     let bad_count = unseen_count.saturating_sub(decoded.len());
                     if bad_count > 0 {
                         self.record_peer_bad_tx(
@@ -2231,14 +2259,11 @@ impl NodeRuntime {
                 tx_id: id,
             });
         }
-        let result = if matches!(
-            self.engine.phase(),
-            ConsensusPhase::Open | ConsensusPhase::Establish
-        ) {
-            engine.apply(&mut self.open_view, tx, flags)?
-        } else {
-            engine.probe(&mut self.open_view, tx, flags)?
-        };
+        // Apply speculatively to `open_view` across Open, Establish, AND Processing so
+        // sequential same-account transactions arriving mid-close advance `AccountRoot.Sequence`
+        // smoothly instead of bouncing on `terPRE_SEQ`. (`open_view` is replaced cleanly from
+        // the newly closed ledger in `sync_open_view_to_engine` when close completes.)
+        let result = engine.apply(&mut self.open_view, tx, flags)?;
         if result.applied {
             if !is_pseudo_tx(tx) {
                 self.ledger_mgr
@@ -4199,6 +4224,11 @@ mod tests {
         let (compact_tx, compact_rx) = mpsc::channel(1);
         let (_close_tx, close_rx) = mpsc::channel(4);
         let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
+        let seen_txs_cap = if cfg.effective_consensus_parms().ledger_min_close_ms < 1_000 {
+            SUBSECOND_MAX_SEEN_CACHE
+        } else {
+            MAX_SEEN_CACHE
+        };
         NodeRuntime {
             tx_queue: TxQueue::new(standalone),
             static_unl: cfg.validators.clone(),
@@ -4255,7 +4285,7 @@ mod tests {
             deferred_txs: BTreeMap::new(),
             deferred_slots: HashMap::new(),
             held_txs: BTreeMap::new(),
-            seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
+            seen_txs: RotatingSet::new(seen_txs_cap),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
